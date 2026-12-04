@@ -276,27 +276,7 @@ exports.login = async (req, res, next) => {
     }
 
     // 6. Compare password securely via bcrypt
-    let isMatch = await user.comparePassword(cleanPass);
-
-    // Auto-heal Super Admin password if it was hashed differently or created with an older password
-    if (!isMatch && isSuperUser) {
-      const allowedAdminPasswords = Array.from(
-        new Set([
-          process.env.ADMIN_PASSWORD,
-          "Altera@2025!",
-          "Admin@123456",
-          "admin123",
-          "admin@123",
-          "admin",
-        ].filter(Boolean))
-      );
-
-      if (allowedAdminPasswords.includes(cleanPass)) {
-        user.password = cleanPass;
-        await user.save();
-        isMatch = true;
-      }
-    }
+    const isMatch = await user.comparePassword(cleanPass);
 
     if (!isMatch) {
       return res
@@ -1101,8 +1081,8 @@ exports.verifyOtp = async (req, res, next) => {
       }
     }
 
-    // Check expiration (5 minutes with 30s grace period)
-    if (Date.now() > user.resetPasswordOtpExpire.getTime() + 30 * 1000) {
+    // Check expiration (strictly 5 minutes)
+    if (Date.now() > user.resetPasswordOtpExpire.getTime()) {
       user.resetPasswordOtp = undefined;
       user.resetPasswordOtpExpire = undefined;
       user.resetPasswordAttempts = 0;
@@ -1197,7 +1177,7 @@ exports.verifyOtp = async (req, res, next) => {
 };
 
 /**
- * Reset Password using Reset Token OR direct OTP
+ * Reset Password using verified Reset Token
  * @route POST /api/auth/reset-password
  * @access Public
  */
@@ -1209,42 +1189,47 @@ exports.resetPassword = async (req, res, next) => {
       req.body.identifier ||
       ""
     ).trim();
-    const { otp, resetToken, newPassword, confirmPassword } = req.body;
+    const { resetToken, newPassword, confirmPassword } = req.body;
 
     // Explicit rejection of disabled admin accounts
-    const rawInputClean = rawInput.toLowerCase();
     const superEmail = getSuperAdminEmail();
     const disabledList = getDisabledAdminEmails();
+    const { isSuper, cleanInput } = rawInput
+      ? getAuthUserQuery(rawInput, superEmail)
+      : { isSuper: false, cleanInput: "" };
 
-    if (disabledList.includes(rawInputClean)) {
+    if (cleanInput && disabledList.includes(cleanInput)) {
       return res.status(403).json({
         success: false,
         message: "This account has been permanently disabled. Access revoked.",
       });
     }
 
-    if (!newPassword) {
+    // Enforce OTP verification before password reset (valid single-use resetToken required)
+    if (!resetToken || typeof resetToken !== "string" || !resetToken.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "OTP verification is required before resetting your password. Please verify your OTP first.",
+      });
+    }
+
+    if (!newPassword || typeof newPassword !== "string") {
       return res.status(400).json({
         success: false,
         message: "Please provide a new password.",
       });
     }
 
-    if (!resetToken && !otp) {
-      return res.status(400).json({
-        success: false,
-        message: "Please provide verification code or reset token.",
-      });
-    }
+    const cleanNewPassword = newPassword.trim();
 
-    if (confirmPassword && newPassword !== confirmPassword) {
+    if (confirmPassword !== undefined && newPassword !== confirmPassword) {
       return res.status(400).json({
         success: false,
         message: "New password and confirm password do not match.",
       });
     }
 
-    if (String(newPassword).length < 6) {
+    if (cleanNewPassword.length < 6) {
       return res.status(400).json({
         success: false,
         message: "New password must be at least 6 characters long.",
@@ -1253,99 +1238,49 @@ exports.resetPassword = async (req, res, next) => {
 
     const genericInvalidMsg = {
       success: false,
-      message: "Invalid or expired password reset request. Please request a new verification code.",
+      message: "Invalid or expired password reset session. Please verify your OTP again.",
     };
 
-    let user = null;
+    // Locate user by single-use SHA-256 hashed resetPasswordToken
+    const tokenHash = crypto.createHash("sha256").update(resetToken.trim()).digest("hex");
+    const user = await User.findOne({
+      resetPasswordToken: tokenHash,
+    }).select(
+      "+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId"
+    );
 
-    // 1. If resetToken is provided, locate user by resetPasswordToken
-    if (resetToken) {
-      const tokenHash = crypto.createHash("sha256").update(String(resetToken).trim()).digest("hex");
-      user = await User.findOne({
-        resetPasswordToken: tokenHash,
-      }).select(
-        "+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId"
-      );
-
-      if (!user) {
-        return res.status(400).json(genericInvalidMsg);
-      }
-
-      if (Date.now() > user.resetPasswordTokenExpire.getTime()) {
-        user.resetPasswordToken = undefined;
-        user.resetPasswordTokenExpire = undefined;
-        await user.save();
-        return res.status(400).json({
-          success: false,
-          message: "Password reset session has expired. Please request a new verification code.",
-        });
-      }
-    } else if (otp) {
-      // 2. Direct OTP flow: find user by query
-      if (!rawInput) {
-        return res.status(400).json({
-          success: false,
-          message: "Please provide your registered email or Employee ID.",
-        });
-      }
-
-      const cleanOtp = String(otp).trim();
-
-      user = await User.findOne(query).select(
-        "+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId"
-      );
-
-      if (!user || !user.resetPasswordOtp || !user.resetPasswordOtpExpire) {
-        return res.status(400).json(genericInvalidMsg);
-      }
-
-      if (Date.now() > user.resetPasswordOtpExpire.getTime() + 30 * 1000) {
-        user.resetPasswordOtp = undefined;
-        user.resetPasswordOtpExpire = undefined;
-        user.resetPasswordAttempts = 0;
-        await user.save();
-        return res.status(400).json({
-          success: false,
-          message: "Verification code has expired. Please request a new one.",
-        });
-      }
-
-      if ((user.resetPasswordAttempts || 0) >= 5) {
-        user.resetPasswordOtp = undefined;
-        user.resetPasswordOtpExpire = undefined;
-        user.resetPasswordAttempts = 0;
-        await user.save();
-        return res.status(400).json({
-          success: false,
-          message: "Too many incorrect attempts. Please request a new verification code.",
-        });
-      }
-
-      const inputHash = crypto.createHash("sha256").update(cleanOtp).digest("hex");
-      let isMatch = false;
-      try {
-        isMatch = crypto.timingSafeEqual(
-          Buffer.from(inputHash, "hex"),
-          Buffer.from(user.resetPasswordOtp, "hex")
-        );
-      } catch (e) {
-        isMatch = false;
-      }
-
-      if (!isMatch) {
-        user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-        if (user.resetPasswordAttempts >= 5) {
-          user.resetPasswordOtp = undefined;
-          user.resetPasswordOtpExpire = undefined;
-          user.resetPasswordAttempts = 0;
-        }
-        await user.save();
-        return res.status(400).json(genericInvalidMsg);
-      }
+    if (!user || !user.resetPasswordToken || !user.resetPasswordTokenExpire) {
+      return res.status(400).json(genericInvalidMsg);
     }
 
-    if (!user) {
-      return res.status(400).json(genericInvalidMsg);
+    // Check token expiration (15 minutes)
+    if (Date.now() > user.resetPasswordTokenExpire.getTime()) {
+      user.resetPasswordToken = undefined;
+      user.resetPasswordTokenExpire = undefined;
+      await user.save();
+      return res.status(400).json({
+        success: false,
+        message: "Password reset session has expired. Please request a new verification code.",
+      });
+    }
+
+    // If caller also supplied an identifier/email, ensure the token actually belongs to that account
+    if (cleanInput) {
+      const userEmailClean = (user.email || "").toLowerCase().trim();
+      const userEmpIdUpper = (user.employeeId || "").toUpperCase().trim();
+      const matchesSuper =
+        isSuper &&
+        (user.role === "SUPER_ADMIN" ||
+          userEmailClean === superEmail ||
+          userEmpIdUpper === "EMP001");
+      const matchesUser =
+        userEmailClean === cleanInput ||
+        (userEmpIdUpper && userEmpIdUpper === rawInput.toUpperCase()) ||
+        matchesSuper;
+
+      if (!matchesUser) {
+        return res.status(400).json(genericInvalidMsg);
+      }
     }
 
     // Explicit rejection if user matches disabled admin accounts
@@ -1359,7 +1294,11 @@ exports.resetPassword = async (req, res, next) => {
     // Role validation if expectedRole is passed
     const expectedRole = (req.body.expectedRole || req.body.role || "").toUpperCase().trim();
     if (expectedRole === "ADMIN" || expectedRole === "SUPER_ADMIN") {
-      const isAdminUser = user.role === "ADMIN" || user.role === "SUPER_ADMIN" || user.employeeId === "EMP001" || isSuper;
+      const isAdminUser =
+        user.role === "ADMIN" ||
+        user.role === "SUPER_ADMIN" ||
+        user.employeeId === "EMP001" ||
+        isSuper;
       if (!isAdminUser) {
         return res.status(403).json({
           success: false,
@@ -1367,7 +1306,11 @@ exports.resetPassword = async (req, res, next) => {
         });
       }
     } else if (expectedRole === "EMPLOYEE") {
-      const isAdminUser = user.role === "ADMIN" || user.role === "SUPER_ADMIN" || user.employeeId === "EMP001" || isSuper;
+      const isAdminUser =
+        user.role === "ADMIN" ||
+        user.role === "SUPER_ADMIN" ||
+        user.employeeId === "EMP001" ||
+        isSuper;
       if (isAdminUser) {
         return res.status(403).json({
           success: false,
@@ -1377,7 +1320,12 @@ exports.resetPassword = async (req, res, next) => {
     }
 
     // Verify & enforce SUPER_ADMIN role before password reset if super admin
-    if (isSuper || user.email === superEmail || user.employeeId === "EMP001" || user.role === "SUPER_ADMIN") {
+    if (
+      isSuper ||
+      (user.email || "").toLowerCase() === superEmail ||
+      user.employeeId === "EMP001" ||
+      user.role === "SUPER_ADMIN"
+    ) {
       user.role = "SUPER_ADMIN";
       user.status = "ACTIVE";
       user.accessStatus = "APPROVED";
@@ -1387,7 +1335,7 @@ exports.resetPassword = async (req, res, next) => {
 
     // Check if new password is compromised using HIBP
     try {
-      const isCompromised = await isPasswordCompromised(newPassword);
+      const isCompromised = await isPasswordCompromised(cleanNewPassword);
       if (isCompromised) {
         return res.status(400).json({
           success: false,
@@ -1399,7 +1347,7 @@ exports.resetPassword = async (req, res, next) => {
     }
 
     // Update password (User.pre('save') hashes it securely via bcrypt)
-    user.password = newPassword;
+    user.password = cleanNewPassword;
 
     // Single-use: Clear reset tokens and OTP fields completely to prevent replay
     user.resetPasswordToken = undefined;

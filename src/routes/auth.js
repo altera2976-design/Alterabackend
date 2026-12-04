@@ -120,26 +120,9 @@ router.post(
   '/reset-password',
   resetPasswordLimiter,
   [
-    body().custom((value, { req }) => {
-      const input = (req.body.email || req.body.employeeId || req.body.identifier || '').trim();
-      if (!input && !req.body.resetToken) {
-        throw new Error('Please provide email/Employee ID or resetToken.');
-      }
-      if (!req.body.otp && !req.body.resetToken) {
-        throw new Error('Please provide either verification code (OTP) or resetToken.');
-      }
-      return true;
-    }),
-    body('otp')
-      .optional()
-      .isString()
-      .trim()
-      .isLength({ min: 6, max: 6 })
-      .withMessage('OTP must be exactly 6 digits.')
-      .isNumeric()
-      .withMessage('OTP must contain numbers only.'),
     body('resetToken')
-      .optional()
+      .notEmpty()
+      .withMessage('OTP verification is required before resetting your password. Please verify your OTP first.')
       .isString()
       .trim(),
     body('newPassword')
@@ -150,7 +133,7 @@ router.post(
     body('confirmPassword')
       .optional()
       .custom((value, { req }) => {
-        if (value && value !== req.body.newPassword) {
+        if (value !== undefined && value !== req.body.newPassword) {
           throw new Error('New password and confirm password do not match.');
         }
         return true;
