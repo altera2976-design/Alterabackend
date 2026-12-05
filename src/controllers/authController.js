@@ -14,6 +14,36 @@ const generateOTP = () => {
   return crypto.randomInt(100000, 1000000).toString();
 };
 
+const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_ACTIVE_REFRESH_TOKENS = 10;
+
+// Helper to issue access JWT + persistent multi-device refresh token
+const issueSessionTokens = async (user) => {
+  const token = generateToken(user._id);
+  const refreshToken = generateToken.generateRefreshToken();
+  const tokenHash = generateToken.hashToken(refreshToken);
+  const now = new Date();
+  const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL_MS);
+
+  try {
+    const doc = await User.findById(user._id).select("+refreshTokens");
+    const existing = Array.isArray(doc?.refreshTokens) ? doc.refreshTokens : [];
+    const active = existing.filter(
+      (t) => t && t.expiresAt && new Date(t.expiresAt) > now
+    );
+    active.push({ tokenHash, expiresAt, createdAt: now });
+    const bounded = active.slice(-MAX_ACTIVE_REFRESH_TOKENS);
+
+    await User.findByIdAndUpdate(user._id, {
+      $set: { refreshTokens: bounded },
+    });
+  } catch (err) {
+    console.warn("⚠️ Failed to persist refresh token:", err.message);
+  }
+
+  return { token, refreshToken };
+};
+
 // The authorized Super Admin email securely read from environment variable
 const getSuperAdminEmail = () => {
   return (
@@ -27,9 +57,8 @@ const getSuperAdminEmail = () => {
 const getDisabledAdminEmails = () => {
   const currentSuper = getSuperAdminEmail();
   const list = [
-    "admin@company.com",
-    "admin@alterainterior.com",
-    "alterakitcheninterior@gmail.com", // Old single-r email disabled
+
+    "alterakitcheninteriorr@gmail.com", // Old single-r email disabled
   ];
   return list.filter((e) => e !== currentSuper);
 };
@@ -45,7 +74,6 @@ const isSuperAdminIdentifier = (cleanInput, superEmail) => {
   return (
     cleanInput === superEmail ||
     cleanInput === "alterakitcheninteriorr@gmail.com" ||
-    cleanInput === "alterakitcheninterior@gmail.com" ||
     cleanInput === "emp001" ||
     cleanInput === "admin" ||
     cleanInput === "alterainterior" ||
@@ -175,6 +203,7 @@ exports.syncSuperAdminAndRevokeOldAccounts = async () => {
       u.accessStatus = "SUSPENDED";
       u.isAdminPanelEnabled = false;
       u.passwordChangedAt = new Date(); // Revokes active JWT sessions immediately
+      u.refreshTokens = [];
       u.resetPasswordOtp = undefined;
       u.resetPasswordToken = undefined;
       u.resetPasswordOtpExpire = undefined;
@@ -284,20 +313,6 @@ exports.login = async (req, res, next) => {
         .json({ success: false, message: "Invalid email or password." });
     }
 
-    // 7. Generate JWT
-    const token = generateToken(user._id);
-
-    const io = req.app.get("io");
-    if (io) {
-      io.emit("user_logged_in", {
-        userId: user._id,
-        name: user.name,
-        role: user.role,
-        time: new Date(),
-      });
-      io.emit("dashboard_updated", { type: "LOGIN", userId: user._id });
-    }
-
     let effectiveRole = user.role;
     if (user.email === superEmail || user.employeeId === "EMP001" || user.role === "SUPER_ADMIN") {
       effectiveRole = "SUPER_ADMIN";
@@ -320,11 +335,26 @@ exports.login = async (req, res, next) => {
       }
     }
 
-    // 6. Return token + user data (password excluded by toJSON transform)
+    // 7. Generate access JWT + sliding refresh token
+    const { token, refreshToken } = await issueSessionTokens(user);
+
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("user_logged_in", {
+        userId: user._id,
+        name: user.name,
+        role: user.role,
+        time: new Date(),
+      });
+      io.emit("dashboard_updated", { type: "LOGIN", userId: user._id });
+    }
+
+    // 8. Return token + refreshToken + user data (password excluded by toJSON transform)
     res.status(200).json({
       success: true,
       message: "Login successful.",
       token,
+      refreshToken,
       user: {
         _id: user._id,
         name: user.name,
@@ -796,8 +826,8 @@ exports.googleLogin = async (req, res, next) => {
       });
     }
 
-    // 5. Generate JWT
-    const token = generateToken(user._id);
+    // 5. Generate access JWT + refresh token
+    const { token, refreshToken } = await issueSessionTokens(user);
 
     const io = req.app.get("io");
     if (io) {
@@ -815,6 +845,7 @@ exports.googleLogin = async (req, res, next) => {
       success: true,
       message: "Google login successful.",
       token,
+      refreshToken,
       user: {
         _id: user._id,
         name: user.name,
@@ -1356,8 +1387,9 @@ exports.resetPassword = async (req, res, next) => {
     user.resetPasswordOtpExpire = undefined;
     user.resetPasswordAttempts = 0;
 
-    // JWT session invalidation: set passwordChangedAt to invalidate all previous sessions
+    // JWT session invalidation: set passwordChangedAt and revoke refresh tokens
     user.passwordChangedAt = new Date();
+    user.refreshTokens = [];
 
     // Ensure status is active and admin panel enabled
     if (user.role === "SUPER_ADMIN" || user.role === "ADMIN") {
@@ -1430,6 +1462,8 @@ exports.changePassword = async (req, res, next) => {
     }
 
     user.password = newPassword;
+    user.passwordChangedAt = new Date();
+    user.refreshTokens = [];
     await user.save();
 
     res.status(200).json({
@@ -1502,7 +1536,7 @@ exports.register = async (req, res, next) => {
       },
     });
 
-    const token = generateToken(user._id);
+    const { token, refreshToken } = await issueSessionTokens(user);
 
     const io = req.app.get("io");
     if (io) {
@@ -1514,6 +1548,7 @@ exports.register = async (req, res, next) => {
       success: true,
       message: "Registration successful.",
       token,
+      refreshToken,
       user: {
         _id: user._id,
         name: user.name,
@@ -1601,5 +1636,142 @@ exports.requestSuperAdminSetupOtp = async (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  }
+};
+
+/**
+ * POST /api/auth/refresh
+ * Exchange a valid refresh token for a fresh access JWT and rotated refresh token
+ * @access Public (requires valid refreshToken)
+ */
+exports.refreshToken = async (req, res, next) => {
+  try {
+    const rawRefreshToken =
+      typeof req.body?.refreshToken === "string" ? req.body.refreshToken.trim() : "";
+
+    if (!rawRefreshToken) {
+      return res.status(401).json({
+        success: false,
+        message: "Refresh token is required.",
+      });
+    }
+
+    const incomingHash = generateToken.hashToken(rawRefreshToken);
+    const user = await User.findOne({
+      "refreshTokens.tokenHash": incomingHash,
+    }).select("+refreshTokens +passwordChangedAt");
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid or expired refresh token. Please login again.",
+      });
+    }
+
+    if (getDisabledAdminEmails().includes((user.email || "").toLowerCase())) {
+      return res.status(401).json({
+        success: false,
+        message: "This account has been disabled. Access revoked.",
+      });
+    }
+
+    if (
+      user.status === "INACTIVE" ||
+      user.status === "SUSPENDED" ||
+      user.accessStatus === "SUSPENDED"
+    ) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Your account has not been authorized by Super Admin. Please contact Super Admin.",
+      });
+    }
+
+    const now = new Date();
+    const matchedEntry = (user.refreshTokens || []).find(
+      (t) => t && t.tokenHash === incomingHash
+    );
+
+    if (!matchedEntry || !matchedEntry.expiresAt || new Date(matchedEntry.expiresAt) <= now) {
+      await User.findByIdAndUpdate(user._id, {
+        $pull: { refreshTokens: { tokenHash: incomingHash } },
+      });
+      return res.status(401).json({
+        success: false,
+        message: "Session has expired. Please login again.",
+      });
+    }
+
+    // Reject refresh token if password was changed after it was issued
+    if (
+      user.passwordChangedAt &&
+      matchedEntry.createdAt &&
+      new Date(matchedEntry.createdAt).getTime() < user.passwordChangedAt.getTime()
+    ) {
+      await User.findByIdAndUpdate(user._id, {
+        $pull: { refreshTokens: { tokenHash: incomingHash } },
+      });
+      return res.status(401).json({
+        success: false,
+        message: "Password was recently changed. Please login again.",
+      });
+    }
+
+    // Rotate refresh token cleanly
+    const newAccessToken = generateToken(user._id);
+    const newRefreshToken = generateToken.generateRefreshToken();
+    const newRefreshHash = generateToken.hashToken(newRefreshToken);
+
+    const remainingActive = (user.refreshTokens || []).filter(
+      (t) =>
+        t &&
+        t.tokenHash !== incomingHash &&
+        t.expiresAt &&
+        new Date(t.expiresAt) > now
+    );
+    remainingActive.push({
+      tokenHash: newRefreshHash,
+      expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_MS),
+      createdAt: now,
+    });
+
+    await User.findByIdAndUpdate(user._id, {
+      $set: { refreshTokens: remainingActive.slice(-MAX_ACTIVE_REFRESH_TOKENS) },
+    });
+
+    return res.status(200).json({
+      success: true,
+      token: newAccessToken,
+      refreshToken: newRefreshToken,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /api/auth/logout
+ * Revoke the supplied refresh token (best-effort)
+ * @access Public
+ */
+exports.logout = async (req, res, next) => {
+  try {
+    const rawRefreshToken =
+      typeof req.body?.refreshToken === "string" ? req.body.refreshToken.trim() : "";
+
+    if (rawRefreshToken) {
+      const tokenHash = generateToken.hashToken(rawRefreshToken);
+      await User.updateOne(
+        { "refreshTokens.tokenHash": tokenHash },
+        { $pull: { refreshTokens: { tokenHash } } }
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Logged out successfully.",
+    });
+  } catch (error) {
+    next(error);
   }
 };

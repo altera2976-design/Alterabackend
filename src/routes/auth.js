@@ -143,6 +143,12 @@ router.post(
   authController.resetPassword
 );
 
+// POST /api/auth/refresh (public, rate-limited — exchange refreshToken for new JWT)
+router.post('/refresh', authLimiter, authController.refreshToken);
+
+// POST /api/auth/logout (public — revoke refreshToken)
+router.post('/logout', authController.logout);
+
 // GET /api/auth/superadmin/status (public)
 router.get('/superadmin/status', authController.getSuperAdminStatus);
 

@@ -162,7 +162,7 @@ const checkPermission = (moduleName, action = "view") => {
 
     // 2. Active status check
     if (req.user?.status === "INACTIVE") {
-      return res.status(401).json({
+      return res.status(403).json({
         success: false,
         message:
           "Your account has been deactivated. Please contact the Super Admin.",
