@@ -15,7 +15,7 @@ const AttendanceSchema = new mongoose.Schema(
     checkInTime: {
       type: Date,
       required: function () {
-        return this.status !== 'LEAVE' && this.status !== 'ABSENT';
+        return !this.isManual && this.status !== 'LEAVE' && this.status !== 'ABSENT';
       },
     },
     checkOutTime: {
@@ -139,6 +139,86 @@ const AttendanceSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    // ── Manual Attendance & Source Tracking ──────────────────────────────────
+    isManual: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    attendanceSource: {
+      type: String,
+      enum: ['SELF', 'ADMIN_MANUAL', 'SUPER_ADMIN_MANUAL'],
+      default: 'SELF',
+    },
+    sourceLabel: {
+      type: String,
+      enum: ['Self Attendance', 'Marked by Admin', 'Marked by Super Admin'],
+      default: 'Self Attendance',
+    },
+    sourceChannel: {
+      type: String,
+      enum: ['APP', 'CRM', 'MOBILE_APP'],
+      default: 'APP',
+    },
+    markedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    markedByName: {
+      type: String,
+      default: '',
+    },
+    markedByRole: {
+      type: String,
+      default: '',
+    },
+    updatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    updatedByName: {
+      type: String,
+      default: '',
+    },
+    editHistory: [
+      {
+        previousStatus: { type: String, default: '' },
+        newStatus: { type: String, default: '' },
+        previousLeaveType: { type: String, default: '' },
+        newLeaveType: { type: String, default: '' },
+        previousCheckInTime: { type: Date, default: null },
+        newCheckInTime: { type: Date, default: null },
+        previousCheckOutTime: { type: Date, default: null },
+        newCheckOutTime: { type: Date, default: null },
+        changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        changedByName: { type: String, default: '' },
+        changedByRole: { type: String, default: '' },
+        sourceChannel: { type: String, default: 'CRM' },
+        remarks: { type: String, default: '' },
+        changedAt: { type: Date, default: Date.now },
+      },
+    ],
+    // ── Soft-Delete Audit Metadata ────────────────────────────────────────────
+    isDeleted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    deletedAt: {
+      type: Date,
+      default: null,
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    deletionReason: {
+      type: String,
+      default: '',
+    },
   },
   {
     timestamps: true,
@@ -158,9 +238,12 @@ AttendanceSchema.pre('validate', function (next) {
   if (typeof next === 'function') next();
 });
 
-// A user can only have one attendance record per day
-AttendanceSchema.index({ userId: 1, date: 1 }, { unique: true });
-AttendanceSchema.index({ date: 1 });
-AttendanceSchema.index({ status: 1, date: 1 });
+// A user can only have one active (non-deleted) attendance record per day
+AttendanceSchema.index(
+  { userId: 1, date: 1 },
+  { unique: true, partialFilterExpression: { isDeleted: false } }
+);
+AttendanceSchema.index({ date: 1, isDeleted: 1 });
+AttendanceSchema.index({ status: 1, date: 1, isDeleted: 1 });
 
 module.exports = mongoose.model('Attendance', AttendanceSchema);

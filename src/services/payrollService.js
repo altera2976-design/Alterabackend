@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const Setting = require('../models/Setting');
 const Attendance = require('../models/Attendance');
+const LeaveRequest = require('../models/LeaveRequest');
 const User = require('../models/User');
 
 const DEFAULT_CONFIG = {
@@ -131,6 +132,14 @@ async function calculateEmployeePayroll(emp, month, config) {
   const attendances = await Attendance.find({
     userId: emp._id,
     date: { $gte: startDate, $lte: endDate },
+    isDeleted: { $ne: true },
+  }).lean();
+
+  const approvedLeaves = await LeaveRequest.find({
+    userId: emp._id,
+    status: 'Approved',
+    startDate: { $lte: new Date(`${endDate}T23:59:59.999Z`) },
+    endDate: { $gte: new Date(`${startDate}T00:00:00.000Z`) },
   }).lean();
 
   const snapshotHash = generateAttendanceSignature(attendances);
@@ -145,7 +154,10 @@ async function calculateEmployeePayroll(emp, month, config) {
   let totalActualWorkingHours = 0;
   let totalOvertimeHours = 0;
 
+  const markedDates = new Set();
+
   attendances.forEach(att => {
+    if (att.date) markedDates.add(att.date);
     // Overtime from check-in/out
     let workedHours = att.totalHours || 0;
     if (!workedHours && att.checkInTime && att.checkOutTime) {
@@ -182,6 +194,29 @@ async function calculateEmployeePayroll(emp, month, config) {
         break;
       default:
         break;
+    }
+  });
+
+  // Reconcile approved LeaveRequests for dates without an Attendance record (prevents double deduction)
+  approvedLeaves.forEach(lr => {
+    const cur = new Date(lr.startDate);
+    const end = new Date(lr.endDate);
+    while (cur <= end) {
+      const y = cur.getUTCFullYear();
+      const m = cur.getUTCMonth() + 1;
+      if (y === year && m === monthNum) {
+        const dStr = `${y}-${String(m).padStart(2, '0')}-${String(cur.getUTCDate()).padStart(2, '0')}`;
+        if (!markedDates.has(dStr)) {
+          markedDates.add(dStr);
+          const isUnpaid = String(lr.leaveType || '').toLowerCase().includes('unpaid') || String(lr.leaveType || '').toLowerCase().includes('lwp');
+          if (isUnpaid) {
+            unpaidLeave++;
+          } else {
+            paidLeave++;
+          }
+        }
+      }
+      cur.setUTCDate(cur.getUTCDate() + 1);
     }
   });
 

@@ -152,7 +152,10 @@ exports.createEmployee = async (req, res, next) => {
     const isCompromised = await isPasswordCompromised(password);
     const requesterIsSuper =
       req.user?.role === "SUPER_ADMIN" ||
-      req.user?.email === (process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com").toLowerCase();
+      req.user?.email ===
+        (
+          process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com"
+        ).toLowerCase();
 
     if (isCompromised && !requesterIsSuper) {
       return res.status(400).json({
@@ -182,6 +185,8 @@ exports.createEmployee = async (req, res, next) => {
       administration: true,
     };
 
+    const isPrivilegedRole = userRole === "ADMIN" || userRole === "SUPER_ADMIN";
+
     const employee = await User.create({
       name: (name || "").trim(),
       email: targetEmail,
@@ -197,11 +202,15 @@ exports.createEmployee = async (req, res, next) => {
       status: "ACTIVE",
       isAdminPanelEnabled:
         isAdminPanelEnabled !== undefined
-          ? Boolean(isAdminPanelEnabled)
-          : userRole === "ADMIN" || userRole === "SUPER_ADMIN",
+          ? Boolean(isAdminPanelEnabled) && userRole !== "EMPLOYEE"
+          : isPrivilegedRole,
       permissions: permissions
-        ? { ...defaultPermissions, ...permissions }
-        : defaultPermissions,
+        ? isPrivilegedRole
+          ? { ...defaultPermissions, ...permissions }
+          : permissions
+        : isPrivilegedRole
+          ? defaultPermissions
+          : {},
     });
 
     const io = req.app.get("io");
@@ -275,27 +284,29 @@ exports.updateEmployee = async (req, res, next) => {
 
     const requesterIsSuper =
       req.user?.role === "SUPER_ADMIN" ||
-      req.user?.email === (process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com").toLowerCase();
+      req.user?.email ===
+        (
+          process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com"
+        ).toLowerCase();
     const targetIsSuper =
       user.role === "SUPER_ADMIN" ||
-      user.email === (process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com").toLowerCase();
+      user.email ===
+        (
+          process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com"
+        ).toLowerCase();
 
     if (targetIsSuper && !requesterIsSuper) {
-      return res
-        .status(403)
-        .json({
-          success: false,
-          message: "Only Super Admin can modify a Super Admin account.",
-        });
+      return res.status(403).json({
+        success: false,
+        message: "Only Super Admin can modify a Super Admin account.",
+      });
     }
 
     if (role && role.toUpperCase() === "SUPER_ADMIN" && !requesterIsSuper) {
-      return res
-        .status(403)
-        .json({
-          success: false,
-          message: "Only Super Admin can assign the Super Admin role.",
-        });
+      return res.status(403).json({
+        success: false,
+        message: "Only Super Admin can assign the Super Admin role.",
+      });
     }
 
     if (name !== undefined) user.name = name;
@@ -320,7 +331,7 @@ exports.updateEmployee = async (req, res, next) => {
       user.isAdminPanelEnabled = Boolean(isAdminPanelEnabled);
     if (permissions !== undefined) {
       user.permissions = permissions;
-      user.markModified('permissions');
+      user.markModified("permissions");
     }
     if (password && password.length >= 6) {
       user.password = password; // Pre-save hook will hash password automatically with bcryptjs
@@ -393,12 +404,10 @@ exports.resetPassword = async (req, res, next) => {
   try {
     const { password } = req.body;
     if (!password || password.length < 6) {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          message: "Password must be at least 6 characters.",
-        });
+      return res.status(400).json({
+        success: false,
+        message: "Password must be at least 6 characters.",
+      });
     }
 
     const user = await User.findById(req.params.id).select("+password");
@@ -465,14 +474,15 @@ exports.deleteEmployee = async (req, res, next) => {
 
     if (
       user.role === "SUPER_ADMIN" ||
-      user.email === (process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com").toLowerCase()
+      user.email ===
+        (
+          process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com"
+        ).toLowerCase()
     ) {
-      return res
-        .status(403)
-        .json({
-          success: false,
-          message: "Primary Super Admin account cannot be deleted.",
-        });
+      return res.status(403).json({
+        success: false,
+        message: "Primary Super Admin account cannot be deleted.",
+      });
     }
 
     await User.findByIdAndDelete(req.params.id);
@@ -704,12 +714,10 @@ exports.uploadEmployeeDocument = async (req, res, next) => {
       user.documents.push(docRecord);
       uploadedDocs.push(docRecord);
     } else {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          message: "No document file provided for upload.",
-        });
+      return res.status(400).json({
+        success: false,
+        message: "No document file provided for upload.",
+      });
     }
 
     await user.save();
@@ -963,7 +971,10 @@ exports.updateAppPermissions = async (req, res, next) => {
       io.emit("entity_changed", {
         entity: "employee",
         action: "permissions_updated",
-        data: { employeeId: employee._id, employeeAppPermissions: updatedPerms },
+        data: {
+          employeeId: employee._id,
+          employeeAppPermissions: updatedPerms,
+        },
       });
     }
 

@@ -81,7 +81,7 @@ exports.getDashboardStats = async (req, res, next) => {
 
         // 3. Today's attendance status counts in 1 query
         Attendance.aggregate([
-          { $match: { date: todayStr } },
+          { $match: { date: todayStr, isDeleted: { $ne: true } } },
           { $group: { _id: '$status', count: { $sum: 1 } } },
         ]),
 
@@ -396,13 +396,14 @@ exports.getDashboardStats = async (req, res, next) => {
         ]
       }).sort({ updatedAt: -1 }).limit(5).lean(),
       Task.find({ assignedTo: user._id }).sort({ dueDate: 1 }).limit(10).lean(),
-      Attendance.findOne({ userId: user._id, date: todayStr }).lean(),
+      Attendance.findOne({ userId: user._id, date: todayStr, isDeleted: { $ne: true } }).lean(),
       Payroll.find({ userId: user._id }).sort({ month: -1 }).limit(6).lean(),
       Notification.countDocuments({ recipientId: user._id, isRead: false }),
       AuditLog.find({ actor: user.name }).sort({ createdAt: -1 }).limit(5).lean(),
       Attendance.find({
         userId: user._id,
-        date: { $gte: `${currentMonth}-01`, $lte: `${currentMonth}-31` }
+        date: { $gte: `${currentMonth}-01`, $lte: `${currentMonth}-31` },
+        isDeleted: { $ne: true },
       }).lean(),
     ]);
 

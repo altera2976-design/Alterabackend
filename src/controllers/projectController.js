@@ -1,36 +1,43 @@
-const Project = require('../models/Project');
-const Task = require('../models/Task');
-const ProjectPhoto = require('../models/ProjectPhoto');
-const ProjectIssue = require('../models/ProjectIssue');
-const AuditLog = require('../models/AuditLog');
-const Notification = require('../models/Notification');
-const Attendance = require('../models/Attendance');
-const Quotation = require('../models/Quotation');
-const User = require('../models/User');
+const Project = require("../models/Project");
+const Task = require("../models/Task");
+const ProjectPhoto = require("../models/ProjectPhoto");
+const ProjectIssue = require("../models/ProjectIssue");
+const AuditLog = require("../models/AuditLog");
+const Notification = require("../models/Notification");
+const Attendance = require("../models/Attendance");
+const Quotation = require("../models/Quotation");
+const User = require("../models/User");
 
 // Helper: check if requester has administrative privileges
 const checkIsAdmin = (user) => {
   if (!user) return false;
-  const role = (user.role || '').toUpperCase();
-  const email = (user.email || '').toLowerCase();
-  const superEmail = (process.env.SUPER_ADMIN_EMAIL || 'alterakitcheninteriorr@gmail.com').toLowerCase();
-  return (
-    role === 'ADMIN' ||
-    role === 'SUPER_ADMIN' ||
-    role === 'SUPERADMIN' ||
-    role.includes('ADMIN') ||
+  const role = (user.role || "").toUpperCase();
+  const email = (user.email || "").toLowerCase();
+  const superEmail = (
+    process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com"
+  ).toLowerCase();
+  if (
+    role === "SUPER_ADMIN" ||
+    role === "SUPERADMIN" ||
     email === superEmail ||
-    user.employeeId === 'EMP001' ||
+    user.employeeId === "EMP001"
+  ) {
+    return true;
+  }
+  return (
+    (role === "ADMIN" || role.includes("ADMIN")) &&
     user.isAdminPanelEnabled === true
   );
 };
 
 // Helper: generate unique project ID without collision
 const generateProjectId = async (customId) => {
-  if (customId && typeof customId === 'string' && customId.trim()) {
+  if (customId && typeof customId === "string" && customId.trim()) {
     return customId.trim();
   }
-  const latestProject = await Project.findOne({}, { projectId: 1 }).sort({ createdAt: -1 });
+  const latestProject = await Project.findOne({}, { projectId: 1 }).sort({
+    createdAt: -1,
+  });
   let nextNum = 1;
   if (latestProject && latestProject.projectId) {
     const match = latestProject.projectId.match(/\d+/);
@@ -38,10 +45,10 @@ const generateProjectId = async (customId) => {
       nextNum = parseInt(match[0], 10) + 1;
     }
   }
-  let candidate = `PR-${String(nextNum).padStart(5, '0')}`;
+  let candidate = `PR-${String(nextNum).padStart(5, "0")}`;
   while (await Project.exists({ projectId: candidate })) {
     nextNum++;
-    candidate = `PR-${String(nextNum).padStart(5, '0')}`;
+    candidate = `PR-${String(nextNum).padStart(5, "0")}`;
   }
   return candidate;
 };
@@ -49,17 +56,25 @@ const generateProjectId = async (customId) => {
 // Helper: emit socket event if io available
 const emitSocket = (req, event, data) => {
   try {
-    const io = req.app.get('io');
+    const io = req.app.get("io");
     if (io) {
       io.emit(event, data);
     }
   } catch (err) {
-    console.error('Socket emit error:', err.message);
+    console.error("Socket emit error:", err.message);
   }
 };
 
 // Helper: create audit log entry
-const logAudit = async ({ req, action, project, description, oldValue, newValue, attachment }) => {
+const logAudit = async ({
+  req,
+  action,
+  project,
+  description,
+  oldValue,
+  newValue,
+  attachment,
+}) => {
   try {
     await AuditLog.create({
       userId: req.user._id,
@@ -74,7 +89,7 @@ const logAudit = async ({ req, action, project, description, oldValue, newValue,
       newValue,
     });
   } catch (err) {
-    console.error('AuditLog creation error:', err.message);
+    console.error("AuditLog creation error:", err.message);
   }
 };
 
@@ -93,32 +108,32 @@ exports.getProjects = async (req, res, next) => {
     if (!isAdmin) {
       // Non-admins see projects where they are assigned, project manager, or creator
       filter.$or = [
-        { 'assignedTeam.userId': req.user._id },
-        { 'projectManager.userId': req.user._id },
+        { "assignedTeam.userId": req.user._id },
+        { "projectManager.userId": req.user._id },
         { createdBy: req.user._id },
       ];
     } else if (employeeId) {
       filter.$or = [
-        { 'assignedTeam.userId': employeeId },
-        { 'projectManager.userId': employeeId },
+        { "assignedTeam.userId": employeeId },
+        { "projectManager.userId": employeeId },
         { createdBy: employeeId },
       ];
     }
 
-    if (status && status !== 'All') {
+    if (status && status !== "All") {
       filter.status = status;
     }
 
-    if (priority && priority !== 'All') {
+    if (priority && priority !== "All") {
       filter.priority = priority;
     }
 
-    if (type && type !== 'All') {
+    if (type && type !== "All") {
       filter.projectType = type;
     }
 
     if (search) {
-      const searchRegex = new RegExp(search, 'i');
+      const searchRegex = new RegExp(search, "i");
       filter.$and = filter.$and || [];
       filter.$and.push({
         $or: [
@@ -126,7 +141,7 @@ exports.getProjects = async (req, res, next) => {
           { projectId: searchRegex },
           { client: searchRegex },
           { projectAddress: searchRegex },
-          { 'assignedTeam.name': searchRegex },
+          { "assignedTeam.name": searchRegex },
         ],
       });
     }
@@ -138,7 +153,8 @@ exports.getProjects = async (req, res, next) => {
       if (!isAdmin) {
         const isOwnerOrPM =
           (p.createdBy && p.createdBy.toString() === req.user._id.toString()) ||
-          (p.projectManager && p.projectManager.userId?.toString() === req.user._id.toString());
+          (p.projectManager &&
+            p.projectManager.userId?.toString() === req.user._id.toString());
         if (isOwnerOrPM) {
           return p;
         }
@@ -166,26 +182,36 @@ exports.getProject = async (req, res, next) => {
   try {
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     const isAdmin = checkIsAdmin(req.user);
     if (!isAdmin) {
       const isAssigned =
-        project.assignedTeam?.some((member) => member.userId?.toString() === req.user._id.toString()) ||
-        (project.projectManager && project.projectManager.userId?.toString() === req.user._id.toString()) ||
-        (project.createdBy && project.createdBy.toString() === req.user._id.toString());
+        project.assignedTeam?.some(
+          (member) => member.userId?.toString() === req.user._id.toString(),
+        ) ||
+        (project.projectManager &&
+          project.projectManager.userId?.toString() ===
+            req.user._id.toString()) ||
+        (project.createdBy &&
+          project.createdBy.toString() === req.user._id.toString());
 
       if (!isAssigned) {
         return res.status(403).json({
           success: false,
-          message: 'Access denied. You are not assigned to this project.',
+          message: "Access denied. You are not assigned to this project.",
         });
       }
 
       const isOwnerOrPM =
-        (project.createdBy && project.createdBy.toString() === req.user._id.toString()) ||
-        (project.projectManager && project.projectManager.userId?.toString() === req.user._id.toString());
+        (project.createdBy &&
+          project.createdBy.toString() === req.user._id.toString()) ||
+        (project.projectManager &&
+          project.projectManager.userId?.toString() ===
+            req.user._id.toString());
 
       return res.status(200).json({
         success: true,
@@ -215,22 +241,26 @@ exports.createProject = async (req, res, next) => {
     if (!projectManager || !projectManager.userId) {
       projectManager = {
         userId: req.user._id,
-        name: req.user.name || 'Admin',
-        email: req.user.email || '',
-        phone: req.user.phone || '',
+        name: req.user.name || "Admin",
+        email: req.user.email || "",
+        phone: req.user.phone || "",
       };
     }
 
     // Ensure creator is present in assignedTeam
-    let assignedTeam = Array.isArray(req.body.assignedTeam) ? [...req.body.assignedTeam] : [];
-    const hasCreator = assignedTeam.some((m) => m.userId && m.userId.toString() === req.user._id.toString());
+    let assignedTeam = Array.isArray(req.body.assignedTeam)
+      ? [...req.body.assignedTeam]
+      : [];
+    const hasCreator = assignedTeam.some(
+      (m) => m.userId && m.userId.toString() === req.user._id.toString(),
+    );
     if (!hasCreator) {
       assignedTeam.push({
         userId: req.user._id,
-        name: req.user.name || 'Admin',
-        email: req.user.email || '',
-        phone: req.user.phone || '',
-        role: 'Project Manager',
+        name: req.user.name || "Admin",
+        email: req.user.email || "",
+        phone: req.user.phone || "",
+        role: "Project Manager",
         assignedAt: new Date(),
       });
     }
@@ -238,7 +268,9 @@ exports.createProject = async (req, res, next) => {
     const projectData = {
       ...req.body,
       projectId,
-      projectType: Project.normalizeProjectType ? Project.normalizeProjectType(req.body.projectType) : (req.body.projectType || 'Interior'),
+      projectType: Project.normalizeProjectType
+        ? Project.normalizeProjectType(req.body.projectType)
+        : req.body.projectType || "Interior",
       projectManager,
       assignedTeam,
       createdBy: req.user._id,
@@ -246,37 +278,46 @@ exports.createProject = async (req, res, next) => {
 
     // Calculate initial tasks count if tasks provided
     projectData.tasks = 0;
-    projectData.tasksCount = { total: 0, pending: 0, inProgress: 0, completed: 0, blocked: 0 };
+    projectData.tasksCount = {
+      total: 0,
+      pending: 0,
+      inProgress: 0,
+      completed: 0,
+      blocked: 0,
+    };
 
     const project = await Project.create(projectData);
 
     // Audit log
     await logAudit({
       req,
-      action: 'PROJECT_CREATED',
+      action: "PROJECT_CREATED",
       project,
-      description: `Project "${project.name}" created by ${req.user.name || 'Admin'}`,
+      description: `Project "${project.name}" created by ${req.user.name || "Admin"}`,
       newValue: project.toObject(),
     });
 
     // Notify assigned team members
     if (project.assignedTeam && project.assignedTeam.length > 0) {
       for (const member of project.assignedTeam) {
-        if (member.userId && member.userId.toString() !== req.user._id.toString()) {
+        if (
+          member.userId &&
+          member.userId.toString() !== req.user._id.toString()
+        ) {
           await Notification.create({
             recipientId: member.userId,
             senderId: req.user._id,
             senderName: req.user.name,
-            title: 'Assigned to New Project',
+            title: "Assigned to New Project",
             message: `You have been assigned as ${member.role} on project "${project.name}"`,
-            type: 'PROJECT',
+            type: "PROJECT",
             linkId: project._id.toString(),
           });
         }
       }
     }
 
-    emitSocket(req, 'project:created', project);
+    emitSocket(req, "project:created", project);
 
     res.status(201).json({
       success: true,
@@ -295,17 +336,21 @@ exports.updateProject = async (req, res, next) => {
   try {
     let project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     const isAdmin = checkIsAdmin(req.user);
-    const isPM = project.projectManager?.userId?.toString() === req.user._id.toString();
+    const isPM =
+      project.projectManager?.userId?.toString() === req.user._id.toString();
     const isOwner = project.createdBy?.toString() === req.user._id.toString();
 
     if (!isAdmin && !isPM && !isOwner) {
       return res.status(403).json({
         success: false,
-        message: 'Access denied. Only Admins, Project Managers, or Project Owners can update project details.',
+        message:
+          "Access denied. Only Admins, Project Managers, or Project Owners can update project details.",
       });
     }
 
@@ -324,10 +369,14 @@ exports.updateProject = async (req, res, next) => {
     // Auto-update status if progress is 100
     if (updates.progress !== undefined) {
       if (Number(updates.progress) === 100) {
-        updates.status = 'Completed';
-        updates.actualCompletionDate = new Date().toISOString().split('T')[0];
-      } else if (Number(updates.progress) > 0 && updates.progress < 100 && project.status === 'Planning') {
-        updates.status = 'In Progress';
+        updates.status = "Completed";
+        updates.actualCompletionDate = new Date().toISOString().split("T")[0];
+      } else if (
+        Number(updates.progress) > 0 &&
+        updates.progress < 100 &&
+        project.status === "Planning"
+      ) {
+        updates.status = "In Progress";
       }
     }
 
@@ -339,18 +388,18 @@ exports.updateProject = async (req, res, next) => {
     // Audit log
     await logAudit({
       req,
-      action: 'PROJECT_EDITED',
+      action: "PROJECT_EDITED",
       project,
       description: `Project "${project.name}" updated. Status: ${project.status}, Progress: ${project.progress}%`,
       oldValue: { status: oldStatus, progress: oldProgress },
       newValue: { status: project.status, progress: project.progress },
     });
 
-    emitSocket(req, 'project:updated', project);
+    emitSocket(req, "project:updated", project);
 
     res.status(200).json({
       success: true,
-      data: (isAdmin || isPM || isOwner) ? project : project.toEmployeeJSON(),
+      data: isAdmin || isPM || isOwner ? project : project.toEmployeeJSON(),
     });
   } catch (error) {
     next(error);
@@ -365,7 +414,9 @@ exports.deleteProject = async (req, res, next) => {
   try {
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     await Project.findByIdAndDelete(req.params.id);
@@ -375,12 +426,12 @@ exports.deleteProject = async (req, res, next) => {
 
     await logAudit({
       req,
-      action: 'PROJECT_DELETED',
+      action: "PROJECT_DELETED",
       project,
       description: `Project "${project.name}" was deleted.`,
     });
 
-    emitSocket(req, 'project:deleted', { id: req.params.id });
+    emitSocket(req, "project:deleted", { id: req.params.id });
 
     res.status(200).json({ success: true, data: {} });
   } catch (error) {
@@ -397,27 +448,32 @@ exports.assignTeamMember = async (req, res, next) => {
     const { userId, role } = req.body;
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     const employee = await User.findById(userId);
     if (!employee) {
-      return res.status(404).json({ success: false, message: 'Employee not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Employee not found" });
     }
 
     const existingIndex = project.assignedTeam.findIndex(
-      (m) => m.userId.toString() === userId.toString()
+      (m) => m.userId.toString() === userId.toString(),
     );
 
     if (existingIndex >= 0) {
-      project.assignedTeam[existingIndex].role = role || project.assignedTeam[existingIndex].role;
+      project.assignedTeam[existingIndex].role =
+        role || project.assignedTeam[existingIndex].role;
     } else {
       project.assignedTeam.push({
         userId: employee._id,
         name: employee.name,
         email: employee.email,
-        phone: employee.phone || '',
-        role: role || 'Site Engineer',
+        phone: employee.phone || "",
+        role: role || "Site Engineer",
         assignedAt: new Date(),
       });
     }
@@ -426,22 +482,22 @@ exports.assignTeamMember = async (req, res, next) => {
 
     await logAudit({
       req,
-      action: 'EMPLOYEE_ASSIGNED',
+      action: "EMPLOYEE_ASSIGNED",
       project,
-      description: `Assigned ${employee.name} as ${role || 'Team Member'} to project "${project.name}"`,
+      description: `Assigned ${employee.name} as ${role || "Team Member"} to project "${project.name}"`,
     });
 
     await Notification.create({
       recipientId: employee._id,
       senderId: req.user._id,
       senderName: req.user.name,
-      title: 'Project Assignment',
-      message: `You were assigned as ${role || 'Team Member'} to "${project.name}"`,
-      type: 'PROJECT',
+      title: "Project Assignment",
+      message: `You were assigned as ${role || "Team Member"} to "${project.name}"`,
+      type: "PROJECT",
       linkId: project._id.toString(),
     });
 
-    emitSocket(req, 'project:updated', project);
+    emitSocket(req, "project:updated", project);
 
     res.status(200).json({ success: true, data: project });
   } catch (error) {
@@ -457,22 +513,24 @@ exports.removeTeamMember = async (req, res, next) => {
   try {
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     project.assignedTeam = project.assignedTeam.filter(
-      (m) => m.userId.toString() !== req.params.userId.toString()
+      (m) => m.userId.toString() !== req.params.userId.toString(),
     );
     await project.save();
 
     await logAudit({
       req,
-      action: 'EMPLOYEE_REMOVED',
+      action: "EMPLOYEE_REMOVED",
       project,
       description: `Removed team member from project "${project.name}"`,
     });
 
-    emitSocket(req, 'project:updated', project);
+    emitSocket(req, "project:updated", project);
 
     res.status(200).json({ success: true, data: project });
   } catch (error) {
@@ -488,18 +546,22 @@ exports.uploadProjectFile = async (req, res, next) => {
   try {
     const { name, url, category, size } = req.body;
     if (!name || !url) {
-      return res.status(400).json({ success: false, message: 'Name and URL are required' });
+      return res
+        .status(400)
+        .json({ success: false, message: "Name and URL are required" });
     }
 
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     const newAttachment = {
       name,
       url,
-      category: category || 'Other',
+      category: category || "Other",
       size: size || 0,
       uploadedBy: req.user._id,
       uploadedByName: req.user.name,
@@ -511,13 +573,13 @@ exports.uploadProjectFile = async (req, res, next) => {
 
     await logAudit({
       req,
-      action: 'FILE_UPLOADED',
+      action: "FILE_UPLOADED",
       project,
       description: `Uploaded document "${name}" (${category})`,
       attachment: url,
     });
 
-    emitSocket(req, 'project:updated', project);
+    emitSocket(req, "project:updated", project);
 
     res.status(201).json({ success: true, data: project.attachments });
   } catch (error) {
@@ -533,12 +595,16 @@ exports.deleteProjectFile = async (req, res, next) => {
   try {
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     const file = project.attachments.id(req.params.fileId);
     if (!file) {
-      return res.status(404).json({ success: false, message: 'File not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "File not found" });
     }
 
     const isAdmin = checkIsAdmin(req.user);
@@ -547,7 +613,8 @@ exports.deleteProjectFile = async (req, res, next) => {
     if (!isAdmin && !isOwner) {
       return res.status(403).json({
         success: false,
-        message: 'Permission denied. Employees cannot delete admin or company files.',
+        message:
+          "Permission denied. Employees cannot delete admin or company files.",
       });
     }
 
@@ -556,14 +623,16 @@ exports.deleteProjectFile = async (req, res, next) => {
 
     await logAudit({
       req,
-      action: 'FILE_DELETED',
+      action: "FILE_DELETED",
       project,
       description: `Deleted document "${file.name}"`,
     });
 
-    emitSocket(req, 'project:updated', project);
+    emitSocket(req, "project:updated", project);
 
-    res.status(200).json({ success: true, message: 'File deleted successfully' });
+    res
+      .status(200)
+      .json({ success: true, message: "File deleted successfully" });
   } catch (error) {
     next(error);
   }
@@ -577,12 +646,16 @@ exports.uploadProgressPhoto = async (req, res, next) => {
   try {
     const { photoUrl, description, location, category, taskId } = req.body;
     if (!photoUrl) {
-      return res.status(400).json({ success: false, message: 'photoUrl is required' });
+      return res
+        .status(400)
+        .json({ success: false, message: "photoUrl is required" });
     }
 
     const project = await Project.findById(req.params.id);
     if (!project) {
-      return res.status(404).json({ success: false, message: 'Project not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Project not found" });
     }
 
     const photo = await ProjectPhoto.create({
@@ -592,22 +665,22 @@ exports.uploadProgressPhoto = async (req, res, next) => {
       uploadedBy: req.user._id,
       uploadedByName: req.user.name,
       photoUrl,
-      description: description || '',
+      description: description || "",
       location: location || null,
-      category: category || 'Progress',
+      category: category || "Progress",
       capturedAt: new Date(),
     });
 
     await logAudit({
       req,
-      action: 'PHOTO_UPLOADED',
+      action: "PHOTO_UPLOADED",
       project,
-      description: `${req.user.name} uploaded site photo: ${description || 'Progress update'}`,
+      description: `${req.user.name} uploaded site photo: ${description || "Progress update"}`,
       attachment: photoUrl,
     });
 
-    emitSocket(req, 'project:photo', photo);
-    emitSocket(req, 'project:updated', project);
+    emitSocket(req, "project:photo", photo);
+    emitSocket(req, "project:updated", project);
 
     res.status(201).json({ success: true, data: photo });
   } catch (error) {
@@ -647,7 +720,9 @@ exports.getProjectPhotos = async (req, res, next) => {
  */
 exports.getProjectTimeline = async (req, res, next) => {
   try {
-    const logs = await AuditLog.find({ projectId: req.params.id }).sort({ createdAt: -1 }).limit(50);
+    const logs = await AuditLog.find({ projectId: req.params.id })
+      .sort({ createdAt: -1 })
+      .limit(50);
     res.status(200).json({ success: true, data: logs });
   } catch (error) {
     next(error);
@@ -660,8 +735,8 @@ exports.getProjectTimeline = async (req, res, next) => {
  */
 exports.getProjectAttendance = async (req, res, next) => {
   try {
-    const checkIns = await Attendance.find({ projectId: req.params.id })
-      .populate('userId', 'name employeeId designation phone')
+    const checkIns = await Attendance.find({ projectId: req.params.id, isDeleted: { $ne: true } })
+      .populate("userId", "name employeeId designation phone")
       .sort({ createdAt: -1 })
       .limit(50);
 
@@ -679,7 +754,9 @@ exports.convertQuotationToProject = async (req, res, next) => {
   try {
     const quotation = await Quotation.findById(req.params.quotationId);
     if (!quotation) {
-      return res.status(404).json({ success: false, message: 'Quotation not found' });
+      return res
+        .status(404)
+        .json({ success: false, message: "Quotation not found" });
     }
 
     // Check if project already created from this quotation
@@ -696,30 +773,36 @@ exports.convertQuotationToProject = async (req, res, next) => {
 
     const projectManager = {
       userId: req.user._id,
-      name: req.user.name || 'Admin',
-      email: req.user.email || '',
-      phone: req.user.phone || '',
+      name: req.user.name || "Admin",
+      email: req.user.email || "",
+      phone: req.user.phone || "",
     };
 
-    const assignedTeam = [{
-      userId: req.user._id,
-      name: req.user.name || 'Admin',
-      email: req.user.email || '',
-      phone: req.user.phone || '',
-      role: 'Project Manager',
-      assignedAt: new Date(),
-    }];
+    const assignedTeam = [
+      {
+        userId: req.user._id,
+        name: req.user.name || "Admin",
+        email: req.user.email || "",
+        phone: req.user.phone || "",
+        role: "Project Manager",
+        assignedAt: new Date(),
+      },
+    ];
 
     const project = await Project.create({
       projectId,
-      name: quotation.projectTitle || `${quotation.client.name} - ${quotation.projectType}`,
+      name:
+        quotation.projectTitle ||
+        `${quotation.client.name} - ${quotation.projectType}`,
       client: quotation.client.name,
       clientContact: {
-        phone: quotation.client.phone || '',
-        email: quotation.client.email || '',
+        phone: quotation.client.phone || "",
+        email: quotation.client.email || "",
       },
-      projectAddress: quotation.siteLocation || quotation.client.address || '',
-      projectType: Project.normalizeProjectType ? Project.normalizeProjectType(quotation.projectType) : (quotation.projectType || 'Interior'),
+      projectAddress: quotation.siteLocation || quotation.client.address || "",
+      projectType: Project.normalizeProjectType
+        ? Project.normalizeProjectType(quotation.projectType)
+        : quotation.projectType || "Interior",
       projectManager,
       assignedTeam,
       quotationId: quotation._id,
@@ -738,56 +821,65 @@ exports.convertQuotationToProject = async (req, res, next) => {
         paymentsReceived: 0,
         pendingPayments: quotation.grandTotal || 0,
       },
-      status: 'In Progress',
+      status: "In Progress",
       progress: 0,
-      description: quotation.scopeOfWork || `Converted from quotation ${quotation.quotationNumber}`,
+      description:
+        quotation.scopeOfWork ||
+        `Converted from quotation ${quotation.quotationNumber}`,
       createdBy: req.user._id,
-      startDate: new Date().toISOString().split('T')[0],
+      startDate: new Date().toISOString().split("T")[0],
       expectedCompletionDate: quotation.validUntil
-        ? new Date(quotation.validUntil).toISOString().split('T')[0]
-        : '',
+        ? new Date(quotation.validUntil).toISOString().split("T")[0]
+        : "",
     });
 
     // Update quotation status
-    quotation.status = 'Converted to Project';
+    quotation.status = "Converted to Project";
     await quotation.save();
 
     // Automatically create initial tasks from Quotation items if available
     if (quotation.items && quotation.items.length > 0) {
       let taskCounter = 1;
       for (const item of quotation.items) {
-        const taskId = `TSK-${projectId.replace('PR-', '')}-${String(taskCounter++).padStart(3, '0')}`;
+        const taskId = `TSK-${projectId.replace("PR-", "")}-${String(taskCounter++).padStart(3, "0")}`;
         await Task.create({
           taskId,
           projectId: project._id,
           projectName: project.name,
           name: `${item.room}: ${item.name}`,
-          description: item.description || `Scope: ${item.quantity} ${item.unit}`,
+          description:
+            item.description || `Scope: ${item.quantity} ${item.unit}`,
           assignedTo: req.user._id, // default to creator until re-assigned
           assignedToName: req.user.name,
-          status: 'To Do',
+          status: "To Do",
           progress: 0,
           createdBy: req.user._id,
         });
       }
       const totalTasks = quotation.items.length;
       project.tasks = totalTasks;
-      project.tasksCount = { total: totalTasks, pending: totalTasks, inProgress: 0, completed: 0, blocked: 0 };
+      project.tasksCount = {
+        total: totalTasks,
+        pending: totalTasks,
+        inProgress: 0,
+        completed: 0,
+        blocked: 0,
+      };
       await project.save();
     }
 
     await logAudit({
       req,
-      action: 'QUOTATION_CONVERTED',
+      action: "QUOTATION_CONVERTED",
       project,
       description: `Converted quotation ${quotation.quotationNumber} into project "${project.name}" (Value: ₹${quotation.grandTotal})`,
     });
 
-    emitSocket(req, 'project:created', project);
+    emitSocket(req, "project:created", project);
 
     res.status(201).json({
       success: true,
-      message: 'Quotation successfully converted to project',
+      message: "Quotation successfully converted to project",
       data: project,
     });
   } catch (error) {

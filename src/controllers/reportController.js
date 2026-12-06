@@ -117,7 +117,8 @@ exports.getReportData = async (req, res, next) => {
         { date: { $gte: startStr, $lte: endStr } },
         { createdAt: { $gte: start, $lte: end } }
       ],
-      status: 'PRESENT'
+      status: 'PRESENT',
+      isDeleted: { $ne: true }
     });
 
     // Expenses and Payments
@@ -396,6 +397,7 @@ exports.getDetailedReport = async (req, res, next) => {
 
         // Retrieve attendance records for all employees in period
         const periodAttendance = await Attendance.find({
+          isDeleted: { $ne: true },
           $or: [
             { date: { $gte: startStr, $lte: endStr } },
             { createdAt: { $gte: start, $lte: end } }
@@ -454,6 +456,7 @@ exports.getDetailedReport = async (req, res, next) => {
       // ─────────────────────────────────────────────────────────────
       case 'attendance': {
         const query = {
+          isDeleted: { $ne: true },
           $or: [
             { date: { $gte: startStr, $lte: endStr } },
             { createdAt: { $gte: start, $lte: end } }
@@ -473,7 +476,7 @@ exports.getDetailedReport = async (req, res, next) => {
           .sort({ date: -1, createdAt: -1 });
 
         // Fallback to all recent if empty
-        const fallbackAttQuery = !isAdmin ? { userId: req.user._id } : {};
+        const fallbackAttQuery = !isAdmin ? { userId: req.user._id, isDeleted: { $ne: true } } : { isDeleted: { $ne: true } };
         if (attendanceRecords.length === 0 && (!status || status === 'All')) {
           attendanceRecords = await Attendance.find(fallbackAttQuery)
             .populate('userId', 'name employeeId department designation')
@@ -523,6 +526,13 @@ exports.getDetailedReport = async (req, res, next) => {
           verificationStatus: r.verificationStatus || 'REVIEW_REQUIRED',
           livenessStatus: r.livenessStatus || 'NOT_AVAILABLE',
           geofenceStatus: r.geofenceStatus || 'INSIDE',
+          isManual: r.isManual === true,
+          attendanceSource: r.attendanceSource || (r.isManual ? 'ADMIN_MANUAL' : 'SELF'),
+          sourceLabel: r.sourceLabel || (r.isManual ? 'Marked by Admin' : 'Self Attendance'),
+          sourceChannel: r.sourceChannel || (r.isManual ? 'CRM' : 'APP'),
+          markedByName: r.markedByName || '',
+          updatedByName: r.updatedByName || '',
+          remarks: r.reviewNotes || '',
           checkInSelfie: r.checkInSelfie || null,
           checkOutSelfie: r.checkOutSelfie || null,
           totalHours: r.totalHours || (r.checkInTime && r.checkOutTime ? Math.round(((new Date(r.checkOutTime) - new Date(r.checkInTime)) / 3600000) * 10) / 10 : 0),

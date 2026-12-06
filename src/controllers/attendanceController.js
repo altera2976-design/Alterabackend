@@ -12,6 +12,112 @@ const { AppError } = require('../middleware/errorHandler');
 const googleDriveService = require('../services/googleDrive.service');
 const { broadcastEntityChange } = require('../utils/socketSync');
 
+// Resolve caller's manual attendance source metadata
+const resolveManualSourceMeta = (caller, sourceChannel = 'CRM') => {
+  const roleUpper = (caller?.role || '').toUpperCase();
+  const superEmail = (process.env.SUPER_ADMIN_EMAIL || 'alterakitcheninteriorr@gmail.com').toLowerCase();
+  const isSuper =
+    roleUpper === 'SUPER_ADMIN' ||
+    (caller?.email || '').toLowerCase() === superEmail ||
+    caller?.employeeId === 'EMP001';
+  const channel = String(sourceChannel || 'CRM').toUpperCase() === 'MOBILE_APP' ? 'MOBILE_APP' : 'CRM';
+  return {
+    isSuper,
+    attendanceSource: isSuper ? 'SUPER_ADMIN_MANUAL' : 'ADMIN_MANUAL',
+    sourceLabel: isSuper ? 'Marked by Super Admin' : 'Marked by Admin',
+    sourceChannel: channel,
+  };
+};
+
+// Normalize UI/API status & leaveType inputs cleanly
+const normalizeManualStatus = (rawStatus, rawLeaveType) => {
+  const s = String(rawStatus || 'PRESENT').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (s === 'PAID_LEAVE' || s === 'APPROVED_PAID_LEAVE') {
+    return { status: 'LEAVE', leaveType: 'PAID' };
+  }
+  if (s === 'UNPAID_LEAVE' || s === 'APPROVED_UNPAID_LEAVE') {
+    return { status: 'LEAVE', leaveType: 'UNPAID' };
+  }
+  if (s === 'LEAVE') {
+    const lt = String(rawLeaveType || 'PAID').trim().toUpperCase();
+    return { status: 'LEAVE', leaveType: lt === 'UNPAID' || lt === 'LWP' ? 'UNPAID' : 'PAID' };
+  }
+  if (['PRESENT', 'ABSENT', 'HALF_DAY', 'LATE'].includes(s)) {
+    return { status: s, leaveType: undefined };
+  }
+  return null;
+};
+
+// Parse ISO timestamp or "HH:MM" / "HH:MM AM/PM" on a YYYY-MM-DD date
+const parseManualTime = (dateStr, rawTime) => {
+  if (!rawTime) return null;
+  const trimmed = String(rawTime).trim();
+  if (!trimmed) return null;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) {
+    const d = new Date(trimmed);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const m12 = trimmed.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (m12) {
+    let hh = parseInt(m12[1], 10);
+    const mm = parseInt(m12[2], 10);
+    const ampm = m12[3].toUpperCase();
+    if (ampm === 'PM' && hh < 12) hh += 12;
+    if (ampm === 'AM' && hh === 12) hh = 0;
+    const d = new Date(`${dateStr}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00`);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const m24 = trimmed.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (m24) {
+    const hh = String(parseInt(m24[1], 10)).padStart(2, '0');
+    const mm = String(parseInt(m24[2], 10)).padStart(2, '0');
+    const ss = String(parseInt(m24[3] || '0', 10)).padStart(2, '0');
+    const d = new Date(`${dateStr}T${hh}:${mm}:${ss}`);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  const fallback = new Date(trimmed);
+  return isNaN(fallback.getTime()) ? null : fallback;
+};
+
+// Format normalized attendance record with fallback sourceLabel for legacy rows
+const formatAttendanceWithSource = (rec) => {
+  if (!rec) return null;
+  const obj = typeof rec.toObject === 'function' ? rec.toObject() : { ...rec };
+  obj.attendanceSource = obj.attendanceSource || (obj.isManual ? 'ADMIN_MANUAL' : 'SELF');
+  obj.sourceLabel = obj.sourceLabel || (obj.isManual ? 'Marked by Admin' : 'Self Attendance');
+  obj.sourceChannel = obj.sourceChannel || (obj.isManual ? 'CRM' : 'APP');
+  return obj;
+};
+
+// Helper: Recompute unapproved Payroll snapshot cleanly after attendance change/delete
+const syncUnapprovedPayrollForAttendance = async (userId, dateStr) => {
+  if (!userId || !dateStr || !/^\d{4}-\d{2}/.test(dateStr)) return;
+  try {
+    const month = dateStr.slice(0, 7);
+    const Payroll = require('../models/Payroll');
+    const existingPayroll = await Payroll.findOne({ userId, month });
+    // Never alter historical APPROVED or PAID payroll records
+    if (!existingPayroll || existingPayroll.status === 'APPROVED' || existingPayroll.status === 'PAID') {
+      return;
+    }
+    const { getPayrollConfig, calculateEmployeePayroll } = require('../services/payrollService');
+    const emp = await User.findById(userId);
+    if (!emp) return;
+    const config = await getPayrollConfig();
+    const calculated = await calculateEmployeePayroll(emp, month, config);
+    existingPayroll.perDaySalary = calculated.perDaySalary;
+    existingPayroll.attendanceSummary = calculated.attendanceSummary;
+    existingPayroll.earnings = calculated.earnings;
+    existingPayroll.deductions = calculated.deductions;
+    existingPayroll.netSalary = calculated.netSalary;
+    existingPayroll.proRata = calculated.proRata;
+    existingPayroll.attendanceSnapshotHash = calculated.attendanceSnapshotHash;
+    await existingPayroll.save();
+  } catch (syncErr) {
+    console.warn('Payroll sync warning after attendance deletion:', syncErr.message);
+  }
+};
+
 // Haversine formula to calculate distance between two coordinates in meters
 const calculateDistance = (lat1, lon1, lat2, lon2) => {
   const R = 6371e3; // metres
@@ -137,6 +243,7 @@ exports.scanQr = async (req, res, next) => {
     const existing = await Attendance.findOne({
       userId: req.user._id,
       date: todayStr,
+      isDeleted: { $ne: true },
     });
 
     if (existing) {
@@ -163,6 +270,10 @@ exports.scanQr = async (req, res, next) => {
       distance: Math.round(distance),
       sessionToken,
       userLocation,
+      isManual: false,
+      attendanceSource: 'SELF',
+      sourceLabel: 'Self Attendance',
+      sourceChannel: 'APP',
     });
 
     const io = req.app.get('io');
@@ -198,11 +309,12 @@ exports.getTodayAttendance = async (req, res, next) => {
     const attendance = await Attendance.findOne({
       userId: req.user._id,
       date: todayStr,
+      isDeleted: { $ne: true },
     }).populate('qrId');
 
     res.status(200).json({
       success: true,
-      attendance,
+      attendance: formatAttendanceWithSource(attendance),
     });
   } catch (error) {
     next(error);
@@ -214,13 +326,13 @@ exports.getTodayAttendance = async (req, res, next) => {
  */
 exports.getMyHistory = async (req, res, next) => {
   try {
-    const history = await Attendance.find({ userId: req.user._id })
+    const history = await Attendance.find({ userId: req.user._id, isDeleted: { $ne: true } })
       .sort({ date: -1 })
       .limit(30); // Last 30 days
 
     res.status(200).json({
       success: true,
-      history,
+      history: history.map(formatAttendanceWithSource),
     });
   } catch (error) {
     next(error);
@@ -237,8 +349,8 @@ exports.getAdminStats = async (req, res, next) => {
     // Total employees
     const totalEmployees = await User.countDocuments({ role: 'EMPLOYEE', status: 'ACTIVE' });
     
-    // Today's attendances
-    const attendances = await Attendance.find({ date: todayStr }).populate('userId', 'name employeeId');
+    // Today's active attendances (exclude soft-deleted)
+    const attendances = await Attendance.find({ date: todayStr, isDeleted: { $ne: true } }).populate('userId', 'name employeeId');
 
     const present = attendances.filter(a => a.status === 'PRESENT').length;
     const late = attendances.filter(a => a.status === 'LATE').length;
@@ -274,8 +386,8 @@ exports.getDailyAttendanceList = async (req, res, next) => {
     // 1. Get all active employees
     const employees = await User.find({ role: 'EMPLOYEE', status: 'ACTIVE' }).select('name employeeId email profileImage').lean();
     
-    // 2. Get attendance records for this date
-    const attendances = await Attendance.find({ date: targetDate }).lean();
+    // 2. Get active attendance records for this date (exclude soft-deleted)
+    const attendances = await Attendance.find({ date: targetDate, isDeleted: { $ne: true } }).lean();
     const attendanceMap = {};
     attendances.forEach(a => {
       attendanceMap[a.userId.toString()] = a;
@@ -304,6 +416,19 @@ exports.getDailyAttendanceList = async (req, res, next) => {
         reviewNotes: record ? record.reviewNotes : null,
         dailyUpdate: record ? record.dailyUpdate : null,
         otHours: record ? record.otHours : null,
+        leaveType: record ? record.leaveType : null,
+        isManual: record ? record.isManual === true : false,
+        attendanceSource: record ? (record.attendanceSource || (record.isManual ? 'ADMIN_MANUAL' : 'SELF')) : null,
+        sourceLabel: record ? (record.sourceLabel || (record.isManual ? 'Marked by Admin' : 'Self Attendance')) : null,
+        sourceChannel: record ? (record.sourceChannel || (record.isManual ? 'CRM' : 'APP')) : null,
+        markedBy: record ? record.markedBy : null,
+        markedByName: record ? record.markedByName : null,
+        updatedBy: record ? record.updatedBy : null,
+        updatedByName: record ? record.updatedByName : null,
+        remarks: record ? (record.remarks || []) : [],
+        editHistory: record ? (record.editHistory || []) : [],
+        createdAt: record ? record.createdAt : null,
+        updatedAt: record ? record.updatedAt : null,
       };
     });
 
@@ -332,7 +457,12 @@ exports.getMonthlyStats = async (req, res, next) => {
     const startDate = `${month}-01`;
     const endDate = `${month}-31`;
 
-    const query = { date: { $gte: startDate, $lte: endDate } };
+    const query = { date: { $gte: startDate, $lte: endDate }, isDeleted: { $ne: true } };
+    const roleUpper = (req.user.role || '').toUpperCase();
+    const isAdminCaller =
+      roleUpper === 'ADMIN' ||
+      roleUpper === 'SUPER_ADMIN' ||
+      roleUpper.includes('ADMIN');
 
     // If a userId query param was supplied, validate and authorize it
     if (userId) {
@@ -343,19 +473,21 @@ exports.getMonthlyStats = async (req, res, next) => {
 
       // ── SECURITY: employees may only query their own record ───────────────
       // Re-verify against the server-side session — never trust req.body/query for identity.
-      if (req.user.role !== 'ADMIN' && req.user._id.toString() !== userId) {
+      if (!isAdminCaller && req.user._id.toString() !== userId) {
         return res.status(403).json({ success: false, message: 'Not authorized to view other user stats.' });
       }
 
       query.userId = new mongoose.Types.ObjectId(userId);
     } else {
       // No userId supplied — employees are scoped to themselves; admins see all.
-      if (req.user.role !== 'ADMIN') {
+      if (!isAdminCaller) {
         query.userId = req.user._id;
       }
     }
 
-    const records = await Attendance.find(query).lean();
+    const records = await Attendance.find(query)
+      .populate('userId', 'name employeeId department')
+      .lean();
 
     let present = 0, late = 0, absent = 0, halfDay = 0;
     records.forEach(r => {
@@ -375,7 +507,7 @@ exports.getMonthlyStats = async (req, res, next) => {
         absent,
         totalMarked: present + late + halfDay + absent
       },
-      records
+      records: records.map(formatAttendanceWithSource),
     });
   } catch (error) {
     next(error);
@@ -510,13 +642,16 @@ exports.markSelfieAttendance = async (req, res, next) => {
       const existing = await Attendance.findOne({
         userId: req.user._id,
         date: todayStr,
+        isDeleted: { $ne: true },
       });
 
       if (existing) {
         return res.status(400).json({
           success: false,
-          message: 'Attendance already checked in for today.',
-          attendance: existing,
+          message: existing.isManual
+            ? `Attendance for today is already marked as ${existing.status} (${existing.sourceLabel || 'Marked by Admin'}).`
+            : 'Attendance already checked in for today.',
+          attendance: formatAttendanceWithSource(existing),
         });
       }
 
@@ -548,6 +683,10 @@ exports.markSelfieAttendance = async (req, res, next) => {
         verificationStatus,
         livenessStatus,
         geofenceStatus,
+        isManual: false,
+        attendanceSource: 'SELF',
+        sourceLabel: 'Self Attendance',
+        sourceChannel: 'APP',
       });
 
       if (projectId) {
@@ -573,6 +712,7 @@ exports.markSelfieAttendance = async (req, res, next) => {
       const existing = await Attendance.findOne({
         userId: req.user._id,
         date: todayStr,
+        isDeleted: { $ne: true },
       });
 
       if (!existing) {
@@ -657,13 +797,15 @@ exports.getSelfieImage = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid attendance ID' });
     }
 
-    const attendance = await Attendance.findById(id);
+    const attendance = await Attendance.findOne({ _id: id, isDeleted: { $ne: true } });
     if (!attendance) {
       return res.status(404).json({ success: false, message: 'Attendance record not found' });
     }
 
     // ── SECURITY: Only record owner or Admin may access selfie ───────────────
-    if (req.user.role !== 'ADMIN' && attendance.userId.toString() !== req.user._id.toString()) {
+    const callerRole = (req.user.role || '').toUpperCase();
+    const isCallerAdmin = callerRole === 'ADMIN' || callerRole === 'SUPER_ADMIN' || callerRole.includes('ADMIN');
+    if (!isCallerAdmin && attendance.userId.toString() !== req.user._id.toString()) {
       return res.status(403).json({
         success: false,
         message: 'Access denied: You are not authorized to view this selfie.',
@@ -712,10 +854,15 @@ exports.reviewAttendanceRecord = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid attendance ID' });
     }
 
-    const attendance = await Attendance.findById(id);
+    const attendance = await Attendance.findOne({ _id: id, isDeleted: { $ne: true } });
     if (!attendance) {
       return res.status(404).json({ success: false, message: 'Attendance record not found' });
     }
+
+    const previousStatus = attendance.status;
+    const previousLeaveType = attendance.leaveType;
+    const previousIn = attendance.checkInTime;
+    const previousOut = attendance.checkOutTime;
 
     if (verificationStatus && ['VERIFIED', 'REVIEW_REQUIRED', 'FAILED'].includes(verificationStatus)) {
       attendance.verificationStatus = verificationStatus;
@@ -731,16 +878,38 @@ exports.reviewAttendanceRecord = async (req, res, next) => {
 
     attendance.reviewedBy = req.user._id;
     attendance.reviewedAt = new Date();
+    attendance.updatedBy = req.user._id;
+    attendance.updatedByName = req.user?.name || 'Administrator';
+    if (!attendance.editHistory) attendance.editHistory = [];
+    attendance.editHistory.push({
+      previousStatus,
+      newStatus: attendance.status,
+      previousLeaveType,
+      newLeaveType: attendance.leaveType,
+      previousCheckInTime: previousIn,
+      newCheckInTime: attendance.checkInTime,
+      previousCheckOutTime: previousOut,
+      newCheckOutTime: attendance.checkOutTime,
+      changedBy: req.user._id,
+      changedByName: req.user?.name || 'Administrator',
+      changedByRole: req.user?.role || 'ADMIN',
+      sourceChannel: req.body?.sourceChannel === 'MOBILE_APP' ? 'MOBILE_APP' : 'CRM',
+      remarks: reviewNotes || '',
+      changedAt: new Date(),
+    });
 
     await attendance.save();
+    await syncUnapprovedPayrollForAttendance(attendance.userId, attendance.date);
 
     const io = req.app.get('io');
     if (io) {
       io.emit('attendance_updated', {
+        type: 'REVIEW',
         userId: attendance.userId,
         date: attendance.date,
         status: attendance.status,
         verificationStatus: attendance.verificationStatus,
+        sourceLabel: attendance.sourceLabel || (attendance.isManual ? 'Marked by Admin' : 'Self Attendance'),
       });
     }
 
@@ -827,14 +996,14 @@ exports.addRemark = async (req, res, next) => {
 
     let attendance;
     if (attendanceId) {
-      attendance = await Attendance.findById(attendanceId);
+      attendance = await Attendance.findOne({ _id: attendanceId, isDeleted: { $ne: true } });
     } else if (date) {
       const queryDate = date || new Date().toISOString().split('T')[0];
       const targetUserId = (req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN') && req.body.userId 
         ? req.body.userId 
         : req.user._id;
       
-      attendance = await Attendance.findOne({ userId: targetUserId, date: queryDate });
+      attendance = await Attendance.findOne({ userId: targetUserId, date: queryDate, isDeleted: { $ne: true } });
       if (!attendance) {
         attendance = await Attendance.create({
           userId: targetUserId,
@@ -958,7 +1127,7 @@ exports.cleanupOldSelfiesEndpoint = async (req, res, next) => {
 exports.updateDailyUpdateOT = async (req, res, next) => {
   try {
     const { dailyUpdate, otHours } = req.body;
-    const attendance = await Attendance.findById(req.params.id);
+    const attendance = await Attendance.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
     if (!attendance) {
       return res.status(404).json({ success: false, message: 'Attendance record not found' });
     }
@@ -996,7 +1165,7 @@ exports.updateAttendanceRecord = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid attendance record ID.' });
     }
 
-    const attendance = await Attendance.findById(id).populate('userId', 'name email employeeId department');
+    const attendance = await Attendance.findOne({ _id: id, isDeleted: { $ne: true } }).populate('userId', 'name email employeeId department');
     if (!attendance) {
       return res.status(404).json({ success: false, message: 'Attendance record not found.' });
     }
@@ -1056,9 +1225,30 @@ exports.updateAttendanceRecord = async (req, res, next) => {
     }
 
     // If marked absent or leave without times, ensure totalHours is 0
-    if (attendance.status === 'ABSENT') {
+    if (attendance.status === 'ABSENT' || attendance.status === 'LEAVE') {
       attendance.totalHours = 0;
       attendance.otHours = 0;
+    }
+
+    attendance.updatedBy = req.user?._id;
+    attendance.updatedByName = req.user?.name || 'Administrator';
+    if (!attendance.editHistory) attendance.editHistory = [];
+    attendance.editHistory.push({
+      previousStatus: previousSnapshot.status,
+      newStatus: attendance.status,
+      previousCheckInTime: previousSnapshot.checkInTime,
+      newCheckInTime: attendance.checkInTime,
+      previousCheckOutTime: previousSnapshot.checkOutTime,
+      newCheckOutTime: attendance.checkOutTime,
+      changedBy: req.user?._id,
+      changedByName: req.user?.name || 'Administrator',
+      changedByRole: req.user?.role || 'ADMIN',
+      sourceChannel: req.body?.sourceChannel === 'MOBILE_APP' ? 'MOBILE_APP' : 'CRM',
+      remarks: (remarks || '').trim(),
+      changedAt: new Date(),
+    });
+    if (remarks !== undefined) {
+      attendance.reviewNotes = String(remarks).trim();
     }
 
     // Add remark entry for modification history
@@ -1072,6 +1262,7 @@ exports.updateAttendanceRecord = async (req, res, next) => {
     });
 
     await attendance.save();
+    await syncUnapprovedPayrollForAttendance(attendance.userId?._id || attendance.userId, attendance.date);
 
     // Log to central AuditLog
     try {
@@ -1081,7 +1272,13 @@ exports.updateAttendanceRecord = async (req, res, next) => {
         userName: req.user?.name || 'Administrator',
         userRole: req.user?.role || 'ADMIN',
         action: 'ATTENDANCE_RECORD_UPDATED',
-        description: `Updated attendance for ${attendance.userId?.name || 'Employee'} on ${attendance.date}: Status=${attendance.status}, Hours=${attendance.totalHours}`,
+        attendanceId: attendance._id,
+        targetEmployeeId: attendance.userId?._id || attendance.userId,
+        targetEmployeeCode: attendance.userId?.employeeId || '',
+        targetEmployeeName: attendance.userId?.name || 'Employee',
+        attendanceDate: attendance.date,
+        previousStatus: previousSnapshot.status,
+        description: `Updated attendance for ${attendance.userId?.name || 'Employee'} on ${attendance.date}: ${previousSnapshot.status} -> ${attendance.status}`,
         oldValue: previousSnapshot,
         newValue: {
           date: attendance.date,
@@ -1090,27 +1287,371 @@ exports.updateAttendanceRecord = async (req, res, next) => {
           checkOutTime: attendance.checkOutTime,
           totalHours: attendance.totalHours,
           otHours: attendance.otHours,
+          updatedBy: req.user?._id,
+          updatedByName: req.user?.name || 'Administrator',
+          remarks: remarkText,
         },
       });
     } catch (auditErr) {
       console.warn('AuditLog error in updateAttendanceRecord:', auditErr.message);
     }
 
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('attendance_updated', {
+        type: 'UPDATE',
+        userId: attendance.userId?._id || attendance.userId,
+        date: attendance.date,
+        status: attendance.status,
+        sourceLabel: attendance.sourceLabel || (attendance.isManual ? 'Marked by Admin' : 'Self Attendance'),
+      });
+    }
     broadcastEntityChange(req, 'attendance', 'update', attendance);
 
     res.status(200).json({
       success: true,
       message: `Attendance record for ${attendance.userId?.name || 'Employee'} on ${attendance.date} updated successfully.`,
-      data: attendance,
+      data: formatAttendanceWithSource(attendance),
     });
   } catch (error) {
     next(error);
   }
 };
 
-// @desc    Delete attendance record (Admin only)
-// @route   DELETE /api/attendance/:id
+// @desc    Check if an active attendance record already exists for employee & date (Duplicate Check)
+// @route   GET /api/attendance/check-existing?userId=...&date=YYYY-MM-DD
 // @access  Private/Admin
+exports.checkExistingAttendance = async (req, res, next) => {
+  try {
+    const { userId, date } = req.query;
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ success: false, message: 'Valid employee userId is required.' });
+    }
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: 'Valid date (YYYY-MM-DD) is required.' });
+    }
+
+    const existing = await Attendance.findOne({
+      userId,
+      date,
+      isDeleted: { $ne: true },
+    })
+      .populate('userId', 'name employeeId email')
+      .lean();
+
+    return res.status(200).json({
+      success: true,
+      exists: Boolean(existing),
+      attendance: existing ? formatAttendanceWithSource(existing) : null,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// @desc    Mark or update manual attendance by Super Admin / Authorized Admin (CRM or Mobile App)
+// @route   POST /api/attendance/manual
+// @access  Private/Admin
+exports.markManualAttendance = async (req, res, next) => {
+  try {
+    const {
+      userId,
+      date,
+      status: rawStatus,
+      leaveType: rawLeaveType,
+      checkInTime: rawCheckIn,
+      checkOutTime: rawCheckOut,
+      totalHours: rawTotalHours,
+      otHours: rawOtHours,
+      remarks: rawRemarks,
+      sourceChannel,
+      allowUpdate,
+    } = req.body;
+
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({ success: false, message: 'Valid employee selection is required.' });
+    }
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+      return res.status(400).json({ success: false, message: 'Valid attendance date (YYYY-MM-DD) is required.' });
+    }
+
+    const cleanDate = String(date).trim();
+    const normalized = normalizeManualStatus(rawStatus, rawLeaveType);
+    if (!normalized) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid attendance status. Allowed: Present, Absent, Half-Day, Approved Paid Leave, Approved Unpaid Leave.',
+      });
+    }
+
+    const targetEmployee = await User.findById(userId).select('name email employeeId status');
+    if (!targetEmployee) {
+      return res.status(404).json({ success: false, message: 'Selected employee not found.' });
+    }
+
+    const sourceMeta = resolveManualSourceMeta(req.user, sourceChannel);
+    const adminName = req.user?.name || (sourceMeta.isSuper ? 'Super Admin' : 'Administrator');
+    const adminRole = sourceMeta.isSuper ? 'SUPER_ADMIN' : (req.user?.role || 'ADMIN');
+    const cleanRemarks = String(rawRemarks || '').trim().slice(0, 500);
+
+    const parsedIn = ['ABSENT', 'LEAVE'].includes(normalized.status) ? null : parseManualTime(cleanDate, rawCheckIn);
+    const parsedOut = ['ABSENT', 'LEAVE'].includes(normalized.status) ? null : parseManualTime(cleanDate, rawCheckOut);
+
+    let computedHours = 0;
+    if (normalized.status === 'ABSENT' || normalized.status === 'LEAVE') {
+      computedHours = 0;
+    } else if (rawTotalHours !== undefined && rawTotalHours !== '' && rawTotalHours !== null) {
+      computedHours = Math.max(0, Number(rawTotalHours) || 0);
+    } else if (parsedIn && parsedOut) {
+      let diffMs = parsedOut.getTime() - parsedIn.getTime();
+      if (diffMs < 0) diffMs += 24 * 60 * 60 * 1000;
+      computedHours = Math.round((diffMs / (1000 * 60 * 60)) * 10) / 10;
+    } else if (normalized.status === 'HALF_DAY') {
+      computedHours = 4;
+    } else if (normalized.status === 'PRESENT' || normalized.status === 'LATE') {
+      computedHours = 8;
+    }
+
+    const otVal = ['ABSENT', 'LEAVE'].includes(normalized.status) ? 0 : Math.max(0, Number(rawOtHours) || 0);
+
+    const existing = await Attendance.findOne({
+      userId: targetEmployee._id,
+      date: cleanDate,
+      isDeleted: { $ne: true },
+    });
+
+    if (existing && allowUpdate !== true) {
+      return res.status(409).json({
+        success: false,
+        duplicate: true,
+        message: `Attendance already exists for ${targetEmployee.name} on ${cleanDate} (${existing.status}). Use Update Existing Record to modify it.`,
+        existingAttendance: formatAttendanceWithSource(existing),
+      });
+    }
+
+    let savedRecord;
+    let actionType = 'ATTENDANCE_MANUAL_CREATED';
+    let previousStatus = 'NOT MARKED';
+    let previousSnapshot = null;
+
+    if (existing) {
+      // Enforce granular edit permission if updating an existing record
+      const attPerm = req.user?.permissions?.attendance;
+      const canEdit = sourceMeta.isSuper || attPerm === true || attPerm?.edit === true;
+      if (!canEdit) {
+        return res.status(403).json({
+          success: false,
+          message: 'Access Denied — You do not have permission to modify existing attendance records.',
+        });
+      }
+
+      actionType = 'ATTENDANCE_MANUAL_UPDATED';
+      previousStatus = existing.status;
+      previousSnapshot = {
+        status: existing.status,
+        leaveType: existing.leaveType,
+        checkInTime: existing.checkInTime,
+        checkOutTime: existing.checkOutTime,
+        totalHours: existing.totalHours,
+        sourceLabel: existing.sourceLabel || (existing.isManual ? 'Marked by Admin' : 'Self Attendance'),
+      };
+
+      existing.status = normalized.status;
+      if (normalized.leaveType) existing.leaveType = normalized.leaveType;
+      existing.checkInTime = parsedIn;
+      existing.checkOutTime = parsedOut;
+      existing.totalHours = computedHours;
+      existing.otHours = otVal;
+      existing.isManual = true;
+      existing.attendanceSource = sourceMeta.attendanceSource;
+      existing.sourceLabel = sourceMeta.sourceLabel;
+      existing.sourceChannel = sourceMeta.sourceChannel;
+      existing.verificationStatus = 'VERIFIED';
+      existing.updatedBy = req.user._id;
+      existing.updatedByName = adminName;
+      if (!existing.markedBy) {
+        existing.markedBy = req.user._id;
+        existing.markedByName = adminName;
+        existing.markedByRole = adminRole;
+      }
+      if (cleanRemarks) {
+        existing.reviewNotes = cleanRemarks;
+        if (normalized.status === 'LEAVE') existing.leaveReason = cleanRemarks;
+      }
+      if (!existing.editHistory) existing.editHistory = [];
+      existing.editHistory.push({
+        previousStatus: previousSnapshot.status,
+        newStatus: normalized.status,
+        previousLeaveType: previousSnapshot.leaveType || '',
+        newLeaveType: normalized.leaveType || '',
+        previousCheckInTime: previousSnapshot.checkInTime,
+        newCheckInTime: parsedIn,
+        previousCheckOutTime: previousSnapshot.checkOutTime,
+        newCheckOutTime: parsedOut,
+        changedBy: req.user._id,
+        changedByName: adminName,
+        changedByRole: adminRole,
+        sourceChannel: sourceMeta.sourceChannel,
+        remarks: cleanRemarks || `Updated by ${adminName}`,
+        changedAt: new Date(),
+      });
+      existing.remarks.push({
+        text: cleanRemarks || `${sourceMeta.sourceLabel}: ${previousSnapshot.status} -> ${normalized.status}`,
+        addedBy: req.user._id,
+        addedByName: adminName,
+        addedByRole: adminRole,
+        createdAt: new Date(),
+      });
+
+      await existing.save();
+      savedRecord = existing;
+    } else {
+      const now = new Date();
+      savedRecord = await Attendance.create({
+        userId: targetEmployee._id,
+        date: cleanDate,
+        status: normalized.status,
+        ...(normalized.leaveType ? { leaveType: normalized.leaveType } : {}),
+        ...(normalized.status === 'LEAVE' && cleanRemarks ? { leaveReason: cleanRemarks } : {}),
+        checkInTime: parsedIn,
+        checkOutTime: parsedOut,
+        totalHours: computedHours,
+        otHours: otVal,
+        verificationStatus: 'VERIFIED',
+        geofenceStatus: 'DISABLED',
+        livenessStatus: 'NOT_AVAILABLE',
+        reviewNotes: cleanRemarks,
+        isManual: true,
+        attendanceSource: sourceMeta.attendanceSource,
+        sourceLabel: sourceMeta.sourceLabel,
+        sourceChannel: sourceMeta.sourceChannel,
+        markedBy: req.user._id,
+        markedByName: adminName,
+        markedByRole: adminRole,
+        updatedBy: req.user._id,
+        updatedByName: adminName,
+        editHistory: [
+          {
+            previousStatus: 'NOT MARKED',
+            newStatus: normalized.status,
+            newLeaveType: normalized.leaveType || '',
+            newCheckInTime: parsedIn,
+            newCheckOutTime: parsedOut,
+            changedBy: req.user._id,
+            changedByName: adminName,
+            changedByRole: adminRole,
+            sourceChannel: sourceMeta.sourceChannel,
+            remarks: cleanRemarks || `${sourceMeta.sourceLabel} via ${sourceMeta.sourceChannel}`,
+            changedAt: now,
+          },
+        ],
+        remarks: cleanRemarks
+          ? [
+              {
+                text: cleanRemarks,
+                addedBy: req.user._id,
+                addedByName: adminName,
+                addedByRole: adminRole,
+                createdAt: now,
+              },
+            ]
+          : [],
+      });
+    }
+
+    // Recalculate draft payroll automatically (approved/paid historical payroll stays protected)
+    await syncUnapprovedPayrollForAttendance(targetEmployee._id, cleanDate);
+
+    // Central AuditLog entry
+    try {
+      const AuditLog = require('../models/AuditLog');
+      await AuditLog.create({
+        userId: req.user._id,
+        userName: adminName,
+        userRole: adminRole,
+        action: actionType,
+        attendanceId: savedRecord._id,
+        targetEmployeeId: targetEmployee._id,
+        targetEmployeeCode: targetEmployee.employeeId || '',
+        targetEmployeeName: targetEmployee.name,
+        attendanceDate: cleanDate,
+        previousStatus,
+        description: `${sourceMeta.sourceLabel} (${sourceMeta.sourceChannel}): ${targetEmployee.name} (${targetEmployee.employeeId || 'N/A'}) on ${cleanDate} -> ${normalized.status}${normalized.leaveType ? ` (${normalized.leaveType})` : ''}${cleanRemarks ? ` — ${cleanRemarks}` : ''}`,
+        oldValue: previousSnapshot,
+        newValue: {
+          status: savedRecord.status,
+          leaveType: savedRecord.leaveType,
+          checkInTime: savedRecord.checkInTime,
+          checkOutTime: savedRecord.checkOutTime,
+          totalHours: savedRecord.totalHours,
+          sourceLabel: sourceMeta.sourceLabel,
+          sourceChannel: sourceMeta.sourceChannel,
+          markedBy: req.user._id,
+          markedByName: adminName,
+          remarks: cleanRemarks,
+        },
+        metadata: {
+          attendanceId: savedRecord._id,
+          employeeId: targetEmployee._id,
+          employeeCode: targetEmployee.employeeId || '',
+          employeeName: targetEmployee.name,
+          attendanceDate: cleanDate,
+          previousStatus,
+          updatedStatus: savedRecord.status,
+          createdBy: savedRecord.markedBy,
+          updatedBy: savedRecord.updatedBy,
+          createdAt: savedRecord.createdAt,
+          updatedAt: savedRecord.updatedAt,
+          remarks: cleanRemarks,
+          sourceChannel: sourceMeta.sourceChannel,
+          sourceLabel: sourceMeta.sourceLabel,
+        },
+      });
+    } catch (auditErr) {
+      console.warn('AuditLog error in markManualAttendance:', auditErr.message);
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('attendance_updated', {
+        type: existing ? 'MANUAL_UPDATE' : 'MANUAL_CREATE',
+        id: savedRecord._id,
+        userId: targetEmployee._id,
+        employeeName: targetEmployee.name,
+        employeeCode: targetEmployee.employeeId || '',
+        date: cleanDate,
+        status: savedRecord.status,
+        leaveType: savedRecord.leaveType,
+        sourceLabel: sourceMeta.sourceLabel,
+        sourceChannel: sourceMeta.sourceChannel,
+        markedByName: adminName,
+        checkInTime: savedRecord.checkInTime,
+        checkOutTime: savedRecord.checkOutTime,
+      });
+      io.emit('dashboard_updated', { type: 'MANUAL_ATTENDANCE', date: cleanDate });
+    }
+    broadcastEntityChange(req, 'attendance', existing ? 'update' : 'create', savedRecord);
+
+    return res.status(existing ? 200 : 201).json({
+      success: true,
+      message: `${existing ? 'Updated' : 'Saved'} manual attendance for ${targetEmployee.name} on ${cleanDate} (${sourceMeta.sourceLabel}).`,
+      attendance: formatAttendanceWithSource(savedRecord),
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        duplicate: true,
+        message: 'An attendance record already exists for this employee and date.',
+      });
+    }
+    next(error);
+  }
+};
+
+// @desc    Delete attendance record (Soft-delete with full audit logging; Authorized Admin/Super Admin only)
+// @route   DELETE /api/attendance/:id
+// @access  Private/Admin (requires attendance.delete permission or SUPER_ADMIN)
 exports.deleteAttendanceRecord = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -1119,26 +1660,45 @@ exports.deleteAttendanceRecord = async (req, res, next) => {
     }
 
     const attendance = await Attendance.findById(id).populate('userId', 'name email employeeId');
-    if (!attendance) {
-      return res.status(404).json({ success: false, message: 'Attendance record not found.' });
+    if (!attendance || attendance.isDeleted === true) {
+      return res.status(404).json({
+        success: false,
+        message: 'Attendance record not found or has already been deleted.',
+      });
     }
 
+    const employeeObjId = attendance.userId?._id || attendance.userId;
     const employeeName = attendance.userId?.name || 'Employee';
+    const employeeCode = attendance.userId?.employeeId || '';
     const recordDate = attendance.date;
+    const previousStatus = attendance.status;
+    const deletionReason = String(req.body?.reason || req.query?.reason || '').trim().slice(0, 500);
+    const deletedAt = new Date();
 
     const previousSnapshot = {
+      attendanceId: attendance._id,
+      employeeId: employeeObjId,
+      employeeCode,
       employeeName,
-      date: attendance.date,
-      status: attendance.status,
+      date: recordDate,
+      status: previousStatus,
       checkInTime: attendance.checkInTime,
       checkOutTime: attendance.checkOutTime,
       totalHours: attendance.totalHours,
       otHours: attendance.otHours,
     };
 
-    await Attendance.findByIdAndDelete(id);
+    // Soft-delete so historical audit trace & approved payroll integrity remain safe
+    attendance.isDeleted = true;
+    attendance.deletedAt = deletedAt;
+    attendance.deletedBy = req.user?._id || null;
+    attendance.deletionReason = deletionReason;
+    await attendance.save();
 
-    // Log to central AuditLog
+    // Sync any unapproved (draft) monthly payroll calculation cleanly
+    await syncUnapprovedPayrollForAttendance(employeeObjId, recordDate);
+
+    // Log comprehensive record to central AuditLog
     try {
       const AuditLog = require('../models/AuditLog');
       await AuditLog.create({
@@ -1146,18 +1706,69 @@ exports.deleteAttendanceRecord = async (req, res, next) => {
         userName: req.user?.name || 'Administrator',
         userRole: req.user?.role || 'ADMIN',
         action: 'ATTENDANCE_RECORD_DELETED',
-        description: `Deleted attendance record for ${employeeName} on ${recordDate}`,
+        attendanceId: attendance._id,
+        targetEmployeeId: employeeObjId,
+        targetEmployeeCode: employeeCode,
+        targetEmployeeName: employeeName,
+        attendanceDate: recordDate,
+        previousStatus,
+        deletedBy: req.user?._id,
+        deletedByName: req.user?.name || 'Administrator',
+        deletedAt,
+        deletionReason,
+        description: `Deleted attendance record (${previousStatus}) for ${employeeName}${employeeCode ? ` (${employeeCode})` : ''} on ${recordDate}${deletionReason ? ` — Reason: ${deletionReason}` : ''}`,
         oldValue: previousSnapshot,
+        metadata: {
+          attendanceId: attendance._id,
+          employeeId: employeeObjId,
+          employeeCode,
+          employeeName,
+          attendanceDate: recordDate,
+          previousStatus,
+          deletedBy: req.user?._id,
+          deletedByName: req.user?.name || 'Administrator',
+          deletedAt,
+          deletionReason,
+        },
       });
     } catch (auditErr) {
       console.warn('AuditLog error in deleteAttendanceRecord:', auditErr.message);
     }
 
-    broadcastEntityChange(req, 'attendance', 'delete', { id, employeeName, recordDate });
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('attendance_updated', {
+        type: 'DELETE',
+        id: attendance._id,
+        userId: employeeObjId,
+        employeeName,
+        employeeCode,
+        date: recordDate,
+        previousStatus,
+      });
+      io.emit('dashboard_updated', { type: 'ATTENDANCE_DELETED', date: recordDate });
+    }
+    broadcastEntityChange(req, 'attendance', 'delete', {
+      id: attendance._id,
+      employeeName,
+      employeeCode,
+      recordDate,
+    });
 
     res.status(200).json({
       success: true,
       message: `Attendance record for ${employeeName} on ${recordDate} deleted successfully.`,
+      data: {
+        id: attendance._id,
+        employeeId: employeeObjId,
+        employeeCode,
+        employeeName,
+        date: recordDate,
+        previousStatus,
+        deletedBy: req.user?._id,
+        deletedAt,
+        deletionReason,
+      },
     });
   } catch (error) {
     next(error);

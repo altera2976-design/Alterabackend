@@ -6,7 +6,10 @@ const { AppError } = require("../middleware/errorHandler");
 const { isPasswordCompromised } = require("../utils/hibp");
 const { OAuth2Client } = require("google-auth-library");
 const crypto = require("crypto");
-const { sendPasswordResetOtp, sendPasswordResetConfirmation } = require("../services/emailService");
+const {
+  sendPasswordResetOtp,
+  sendPasswordResetConfirmation,
+} = require("../services/emailService");
 const AuditLog = require("../models/AuditLog");
 
 // Helper to generate a cryptographically secure 6-digit OTP
@@ -29,7 +32,7 @@ const issueSessionTokens = async (user) => {
     const doc = await User.findById(user._id).select("+refreshTokens");
     const existing = Array.isArray(doc?.refreshTokens) ? doc.refreshTokens : [];
     const active = existing.filter(
-      (t) => t && t.expiresAt && new Date(t.expiresAt) > now
+      (t) => t && t.expiresAt && new Date(t.expiresAt) > now,
     );
     active.push({ tokenHash, expiresAt, createdAt: now });
     const bounded = active.slice(-MAX_ACTIVE_REFRESH_TOKENS);
@@ -50,14 +53,15 @@ const getSuperAdminEmail = () => {
     process.env.SUPER_ADMIN_EMAIL ||
     process.env.ADMIN_EMAIL ||
     "alterakitcheninteriorr@gmail.com"
-  ).toLowerCase().trim();
+  )
+    .toLowerCase()
+    .trim();
 };
 
 // Disabled accounts that must NEVER log in or reset passwords
 const getDisabledAdminEmails = () => {
   const currentSuper = getSuperAdminEmail();
   const list = [
-
     "alterakitcheninteriorr@gmail.com", // Old single-r email disabled
   ];
   return list.filter((e) => e !== currentSuper);
@@ -67,7 +71,8 @@ exports.getSuperAdminEmail = getSuperAdminEmail;
 exports.getDisabledAdminEmails = getDisabledAdminEmails;
 
 // Helper to escape regex special characters
-const escapeRegex = (str) => String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escapeRegex = (str) =>
+  String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Identifier check for Super Admin across all login / OTP endpoints
 const isSuperAdminIdentifier = (cleanInput, superEmail) => {
@@ -75,7 +80,6 @@ const isSuperAdminIdentifier = (cleanInput, superEmail) => {
     cleanInput === superEmail ||
     cleanInput === "alterakitcheninteriorr@gmail.com" ||
     cleanInput === "emp001" ||
-    cleanInput === "admin" ||
     cleanInput === "alterainterior" ||
     cleanInput === "superadmin" ||
     cleanInput === "super_admin"
@@ -93,7 +97,9 @@ const getAuthUserQuery = (rawInput, superEmail) => {
     { email: safeRegex },
     { employeeId: (rawInput || "").trim().toUpperCase() },
     { employeeId: (rawInput || "").trim() },
-    { employeeId: new RegExp(`^${escapeRegex((rawInput || "").trim())}$`, "i") },
+    {
+      employeeId: new RegExp(`^${escapeRegex((rawInput || "").trim())}$`, "i"),
+    },
   ];
 
   if (isSuper) {
@@ -102,7 +108,7 @@ const getAuthUserQuery = (rawInput, superEmail) => {
       { email: superEmail },
       { email: safeSuper },
       { employeeId: "EMP001" },
-      { role: "SUPER_ADMIN" }
+      { role: "SUPER_ADMIN" },
     );
   }
 
@@ -123,7 +129,9 @@ const ensureSuperAdminAccount = async () => {
       { employeeId: "EMP001" },
       { role: "SUPER_ADMIN" },
     ],
-  }).select("+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordOtpLastSent +resetPasswordToken +resetPasswordTokenExpire");
+  }).select(
+    "+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordOtpLastSent +resetPasswordToken +resetPasswordTokenExpire",
+  );
 
   if (superAdmin) {
     let modified = false;
@@ -163,7 +171,9 @@ const ensureSuperAdminAccount = async () => {
   }
 
   // Provision new Super Admin account with a secure temporary password
-  const initPass = process.env.ADMIN_PASSWORD || crypto.randomBytes(24).toString("hex") + "!A1";
+  const initPass =
+    process.env.ADMIN_PASSWORD ||
+    crypto.randomBytes(24).toString("hex") + "!A1";
   superAdmin = await User.create({
     name: "Altera Super Admin",
     email: superEmail,
@@ -214,7 +224,10 @@ exports.syncSuperAdminAndRevokeOldAccounts = async () => {
     // 2. Ensure Super Admin account exists, is ACTIVE, and SUPER_ADMIN
     await ensureSuperAdminAccount();
   } catch (err) {
-    console.error("⚠️ Error in syncSuperAdminAndRevokeOldAccounts:", err.message);
+    console.error(
+      "⚠️ Error in syncSuperAdminAndRevokeOldAccounts:",
+      err.message,
+    );
   }
 };
 
@@ -240,7 +253,10 @@ exports.login = async (req, res, next) => {
       });
     }
 
-    const { query: queryConditions, isSuper: isAdminEmail } = getAuthUserQuery(email, superEmail);
+    const { query: queryConditions, isSuper: isAdminEmail } = getAuthUserQuery(
+      email,
+      superEmail,
+    );
 
     let user = await User.findOne(queryConditions).select("+password");
 
@@ -253,7 +269,11 @@ exports.login = async (req, res, next) => {
     }
 
     // 3. Auto-provision or repair default Super Admin account if missing
-    if (isAdminEmail || user?.role === "SUPER_ADMIN" || user?.employeeId === "EMP001") {
+    if (
+      isAdminEmail ||
+      user?.role === "SUPER_ADMIN" ||
+      user?.employeeId === "EMP001"
+    ) {
       if (!user) {
         user = await ensureSuperAdminAccount();
         user = await User.findById(user._id).select("+password");
@@ -282,24 +302,28 @@ exports.login = async (req, res, next) => {
     }
 
     // 5. Check if account is active
-    if (user.status === "INACTIVE" || user.status === "SUSPENDED" || user.accessStatus === "SUSPENDED") {
+    if (
+      user.status === "INACTIVE" ||
+      user.status === "SUSPENDED" ||
+      user.accessStatus === "SUSPENDED"
+    ) {
       return res.status(403).json({
         success: false,
-        message: "Your account has not been authorized by Super Admin. Please contact Super Admin.",
+        message:
+          "Your account has not been authorized by Super Admin. Please contact Super Admin.",
       });
     }
 
     const isSuperUser =
-      isAdminEmail ||
-      user.role === "SUPER_ADMIN" ||
-      user.email === superEmail;
+      isAdminEmail || user.role === "SUPER_ADMIN" || user.email === superEmail;
 
     // Admin panel restriction: Super Admin MUST have granted dashboard access
     if (user.role === "ADMIN" && !isSuperUser) {
       if (user.isAdminPanelEnabled !== true || user.status !== "ACTIVE") {
         return res.status(403).json({
           success: false,
-          message: "Your account has not been authorized by Super Admin. Please contact Super Admin.",
+          message:
+            "Your account has not been authorized by Super Admin. Please contact Super Admin.",
         });
       }
     }
@@ -314,9 +338,13 @@ exports.login = async (req, res, next) => {
     }
 
     let effectiveRole = user.role;
-    if (user.email === superEmail || user.employeeId === "EMP001" || user.role === "SUPER_ADMIN") {
+    if (
+      user.email === superEmail ||
+      user.employeeId === "EMP001" ||
+      user.role === "SUPER_ADMIN"
+    ) {
       effectiveRole = "SUPER_ADMIN";
-      
+
       let needsSave = false;
       if (user.role !== effectiveRole) {
         user.role = effectiveRole;
@@ -368,18 +396,27 @@ exports.login = async (req, res, next) => {
         salary: user.salary,
         workingHours: user.workingHours,
         status: user.status,
-        isAdminPanelEnabled: user.isAdminPanelEnabled ?? true,
-        permissions: user.permissions || {
-          dashboard: true,
-          tasks: true,
-          crm: true,
-          projects: true,
-          salary: true,
-          attendance: true,
-          quotation: true,
-          reports: true,
-          administration: true,
-        },
+        isAdminPanelEnabled:
+          effectiveRole === "SUPER_ADMIN"
+            ? true
+            : effectiveRole === "EMPLOYEE"
+              ? false
+              : user.isAdminPanelEnabled === true,
+        permissions:
+          effectiveRole === "SUPER_ADMIN"
+            ? {
+                dashboard: true,
+                tasks: true,
+                crm: true,
+                projects: true,
+                salary: true,
+                attendance: true,
+                quotation: true,
+                reports: true,
+                administration: true,
+              }
+            : user.permissions || {},
+        employeeAppPermissions: user.employeeAppPermissions,
         accessStatus: user.accessStatus,
         salaryStatus: user.salaryStatus,
         createdAt: user.createdAt,
@@ -401,16 +438,16 @@ exports.register = async (req, res, next) => {
 
     // 1. Validation
     if (!fullName || !email || !password) {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          message: "Please provide name, email and password",
-        });
+      return res.status(400).json({
+        success: false,
+        message: "Please provide name, email and password",
+      });
     }
 
     const cleanEmail = email.toLowerCase().trim();
-    const inputEmployeeId = req.body.employeeId ? req.body.employeeId.trim().toUpperCase() : null;
+    const inputEmployeeId = req.body.employeeId
+      ? req.body.employeeId.trim().toUpperCase()
+      : null;
 
     const superEmail = getSuperAdminEmail();
     const disabledList = getDisabledAdminEmails();
@@ -425,7 +462,8 @@ exports.register = async (req, res, next) => {
     if (cleanEmail === superEmail) {
       return res.status(400).json({
         success: false,
-        message: "The Super Admin account is already provisioned. Please use Login or Forgot Password.",
+        message:
+          "The Super Admin account is already provisioned. Please use Login or Forgot Password.",
       });
     }
 
@@ -434,7 +472,10 @@ exports.register = async (req, res, next) => {
     if (existingUser) {
       return res
         .status(409)
-        .json({ success: false, message: `Email '${cleanEmail}' is already registered.` });
+        .json({
+          success: false,
+          message: `Email '${cleanEmail}' is already registered.`,
+        });
     }
 
     // 3. Check duplicate employee ID if provided in request body
@@ -443,7 +484,10 @@ exports.register = async (req, res, next) => {
       if (existingEmp) {
         return res
           .status(409)
-          .json({ success: false, message: `Employee ID ${inputEmployeeId} is already registered.` });
+          .json({
+            success: false,
+            message: `Employee ID ${inputEmployeeId} is already registered.`,
+          });
       }
     }
 
@@ -466,7 +510,10 @@ exports.register = async (req, res, next) => {
       if (checkDup) {
         return res
           .status(409)
-          .json({ success: false, message: `Employee ID ${employeeId} is already registered.` });
+          .json({
+            success: false,
+            message: `Employee ID ${employeeId} is already registered.`,
+          });
       }
     }
 
@@ -481,6 +528,8 @@ exports.register = async (req, res, next) => {
       status: "ACTIVE",
       accessStatus: "PENDING",
       salaryStatus: "NOT_SET",
+      isAdminPanelEnabled: false,
+      permissions: {},
     });
 
     // 5. Generate JWT token
@@ -509,7 +558,10 @@ exports.register = async (req, res, next) => {
         await Notification.insertMany(notifs);
       }
     } catch (notifErr) {
-      console.warn("⚠️ Failed to create admin notifications on registration:", notifErr.message);
+      console.warn(
+        "⚠️ Failed to create admin notifications on registration:",
+        notifErr.message,
+      );
     }
 
     const io = req.app.get("io");
@@ -568,9 +620,24 @@ exports.getMe = async (req, res, next) => {
         .json({ success: false, message: "User not found." });
     }
 
+    const userObj = user.toJSON ? user.toJSON() : { ...user };
+    const superEmail = getSuperAdminEmail();
+    if (
+      (userObj.email || "").toLowerCase() === superEmail ||
+      userObj.employeeId === "EMP001" ||
+      userObj.role === "SUPER_ADMIN"
+    ) {
+      userObj.role = "SUPER_ADMIN";
+      userObj.isAdminPanelEnabled = true;
+    } else if ((userObj.role || "").toUpperCase() === "EMPLOYEE") {
+      userObj.isAdminPanelEnabled = false;
+    } else {
+      userObj.isAdminPanelEnabled = userObj.isAdminPanelEnabled === true;
+    }
+
     res.status(200).json({
       success: true,
-      user,
+      user: userObj,
     });
   } catch (error) {
     next(error);
@@ -599,12 +666,10 @@ exports.updateProfile = async (req, res, next) => {
         _id: { $ne: user._id },
       });
       if (existingEmail) {
-        return res
-          .status(409)
-          .json({
-            success: false,
-            message: "Email is already in use by another account.",
-          });
+        return res.status(409).json({
+          success: false,
+          message: "Email is already in use by another account.",
+        });
       }
       user.email = email.toLowerCase().trim();
     }
@@ -802,11 +867,17 @@ exports.googleLogin = async (req, res, next) => {
         role: "EMPLOYEE",
         ...(employeeId ? { employeeId } : {}),
         status: "ACTIVE",
+        isAdminPanelEnabled: false,
+        permissions: {},
       });
     }
 
-    // 4. Check if account is active & panel access enabled
-    if (user.status === "INACTIVE" || user.status === "SUSPENDED" || user.accessStatus === "SUSPENDED") {
+    // 4. Check if account is active
+    if (
+      user.status === "INACTIVE" ||
+      user.status === "SUSPENDED" ||
+      user.accessStatus === "SUSPENDED"
+    ) {
       return res.status(401).json({
         success: false,
         message:
@@ -816,15 +887,12 @@ exports.googleLogin = async (req, res, next) => {
 
     const isSuperGoogleUser =
       user.role === "SUPER_ADMIN" ||
-      user.email === superEmail;
+      user.email === superEmail ||
+      user.employeeId === "EMP001";
 
-    if (!isSuperGoogleUser && user.isAdminPanelEnabled !== true) {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Admin Panel access is disabled for your account. Please contact Super Admin.",
-      });
-    }
+    const googleEffectiveRole = isSuperGoogleUser
+      ? "SUPER_ADMIN"
+      : user.role || "EMPLOYEE";
 
     // 5. Generate access JWT + refresh token
     const { token, refreshToken } = await issueSessionTokens(user);
@@ -851,7 +919,7 @@ exports.googleLogin = async (req, res, next) => {
         name: user.name,
         email: user.email,
         phone: user.phone || "",
-        role: user.role,
+        role: googleEffectiveRole,
         employeeId: user.employeeId,
         department: user.department,
         designation: user.designation,
@@ -859,6 +927,25 @@ exports.googleLogin = async (req, res, next) => {
         salary: user.salary,
         workingHours: user.workingHours,
         status: user.status,
+        isAdminPanelEnabled: isSuperGoogleUser
+          ? true
+          : googleEffectiveRole === "EMPLOYEE"
+            ? false
+            : user.isAdminPanelEnabled === true,
+        permissions: isSuperGoogleUser
+          ? {
+              dashboard: true,
+              tasks: true,
+              crm: true,
+              projects: true,
+              salary: true,
+              attendance: true,
+              quotation: true,
+              reports: true,
+              administration: true,
+            }
+          : user.permissions || {},
+        employeeAppPermissions: user.employeeAppPermissions,
         accessStatus: user.accessStatus,
         salaryStatus: user.salaryStatus,
         createdAt: user.createdAt,
@@ -885,34 +972,44 @@ exports.forgotPassword = async (req, res, next) => {
 
     const genericResponse = {
       success: true,
-      message: "If this account is registered, a 6-digit verification code has been sent.",
+      message:
+        "If this account is registered, a 6-digit verification code has been sent.",
     };
 
     if (!rawInput) {
-      return res.status(400).json({ success: false, message: "Please provide a valid email address or Employee ID." });
+      return res
+        .status(400)
+        .json({
+          success: false,
+          message: "Please provide a valid email address or Employee ID.",
+        });
     }
 
     const superEmail = getSuperAdminEmail();
     const disabledList = getDisabledAdminEmails();
-    const { query, isSuper, cleanInput } = getAuthUserQuery(rawInput, superEmail);
+    const { query, isSuper, cleanInput } = getAuthUserQuery(
+      rawInput,
+      superEmail,
+    );
 
     // Explicit rejection of disabled admin accounts
     if (disabledList.includes(cleanInput)) {
       return res.status(403).json({
         success: false,
-        message: "This account has been permanently disabled. Password reset is not permitted.",
+        message:
+          "This account has been permanently disabled. Password reset is not permitted.",
       });
     }
 
     let user = await User.findOne(query).select(
-      "+resetPasswordOtpLastSent +role +name +status +email +employeeId"
+      "+resetPasswordOtpLastSent +role +name +status +email +employeeId",
     );
 
     // If request is for Super Admin and account does not exist in MongoDB yet, provision it securely on-demand
     if (!user && isSuper) {
       user = await ensureSuperAdminAccount();
       user = await User.findById(user._id).select(
-        "+resetPasswordOtpLastSent +role +name +status +email +employeeId"
+        "+resetPasswordOtpLastSent +role +name +status +email +employeeId",
       );
     }
 
@@ -925,12 +1022,17 @@ exports.forgotPassword = async (req, res, next) => {
     if (disabledList.includes((user.email || "").toLowerCase())) {
       return res.status(403).json({
         success: false,
-        message: "This account has been permanently disabled. Password reset is not permitted.",
+        message:
+          "This account has been permanently disabled. Password reset is not permitted.",
       });
     }
 
     // Ensure Super Admin email is correctly set to superEmail and account is active
-    if (user.role === "SUPER_ADMIN" || user.employeeId === "EMP001" || isSuper) {
+    if (
+      user.role === "SUPER_ADMIN" ||
+      user.employeeId === "EMP001" ||
+      isSuper
+    ) {
       user.email = superEmail;
       user.role = "SUPER_ADMIN";
       user.status = "ACTIVE";
@@ -939,38 +1041,56 @@ exports.forgotPassword = async (req, res, next) => {
     }
 
     // Account status check
-    if (user.status === "INACTIVE" || user.accessStatus === "REJECTED" || user.accessStatus === "SUSPENDED") {
+    if (
+      user.status === "INACTIVE" ||
+      user.accessStatus === "REJECTED" ||
+      user.accessStatus === "SUSPENDED"
+    ) {
       return res.status(401).json({
         success: false,
-        message: "Your account is inactive. Please contact your system administrator.",
+        message:
+          "Your account is inactive. Please contact your system administrator.",
       });
     }
 
     // Role validation: Admin can only reset admin accounts; Employees can only reset employee accounts.
-    const expectedRole = (req.body.expectedRole || req.body.role || "").toUpperCase().trim();
+    const expectedRole = (req.body.expectedRole || req.body.role || "")
+      .toUpperCase()
+      .trim();
     if (expectedRole === "ADMIN" || expectedRole === "SUPER_ADMIN") {
-      const isAdminUser = user.role === "ADMIN" || user.role === "SUPER_ADMIN" || user.employeeId === "EMP001";
+      const isAdminUser =
+        user.role === "ADMIN" ||
+        user.role === "SUPER_ADMIN" ||
+        user.employeeId === "EMP001";
       if (!isAdminUser) {
         return res.status(403).json({
           success: false,
-          message: "Employee accounts cannot be reset from the Admin portal. Please use the mobile application.",
+          message:
+            "Employee accounts cannot be reset from the Admin portal. Please use the mobile application.",
         });
       }
     } else if (expectedRole === "EMPLOYEE") {
-      const isAdminUser = user.role === "ADMIN" || user.role === "SUPER_ADMIN" || user.employeeId === "EMP001";
+      const isAdminUser =
+        user.role === "ADMIN" ||
+        user.role === "SUPER_ADMIN" ||
+        user.employeeId === "EMP001";
       if (isAdminUser) {
         return res.status(403).json({
           success: false,
-          message: "Admin accounts cannot be reset through the employee portal. Please use the Admin portal.",
+          message:
+            "Admin accounts cannot be reset through the employee portal. Please use the Admin portal.",
         });
       }
     }
 
     // Resend cooldown check: 60 seconds
     if (user.resetPasswordOtpLastSent) {
-      const timeSinceLastOtp = Date.now() - user.resetPasswordOtpLastSent.getTime();
+      const timeSinceLastOtp =
+        Date.now() - user.resetPasswordOtpLastSent.getTime();
       if (timeSinceLastOtp < 60 * 1000) {
-        const remainingSeconds = Math.ceil((60 * 1000 - timeSinceLastOtp) / 1000);
+        const remainingSeconds = Math.ceil(
+          (60 * 1000 - timeSinceLastOtp) / 1000,
+        );
         return res.status(429).json({
           success: false,
           message: `Please wait ${remainingSeconds} seconds before requesting a new OTP.`,
@@ -1003,7 +1123,7 @@ exports.forgotPassword = async (req, res, next) => {
         userName: user.name,
         userRole: user.role,
         action: "PASSWORD_RECOVERY_OTP_REQUESTED",
-        description: `Password recovery OTP requested for ${user.email} (${user.role || 'EMP001'}) from IP ${req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown"}`,
+        description: `Password recovery OTP requested for ${user.email} (${user.role || "EMP001"}) from IP ${req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown"}`,
       }).catch(console.error);
     }
 
@@ -1011,7 +1131,10 @@ exports.forgotPassword = async (req, res, next) => {
     try {
       await sendPasswordResetOtp(user.email, otp);
     } catch (emailErr) {
-      console.error("❌ Failed to send password reset email:", emailErr.message);
+      console.error(
+        "❌ Failed to send password reset email:",
+        emailErr.message,
+      );
       // Invalidate OTP if sending failed so user isn't locked into an undelivered OTP
       user.resetPasswordOtp = undefined;
       user.resetPasswordOtpExpire = undefined;
@@ -1052,14 +1175,18 @@ exports.verifyOtp = async (req, res, next) => {
     if (!rawInput || !otp) {
       return res.status(400).json({
         success: false,
-        message: "Please provide both email/Employee ID and 6-digit verification code.",
+        message:
+          "Please provide both email/Employee ID and 6-digit verification code.",
       });
     }
 
     const cleanOtp = String(otp).trim();
     const superEmail = getSuperAdminEmail();
     const disabledList = getDisabledAdminEmails();
-    const { query, isSuper, cleanInput } = getAuthUserQuery(rawInput, superEmail);
+    const { query, isSuper, cleanInput } = getAuthUserQuery(
+      rawInput,
+      superEmail,
+    );
 
     // Explicit rejection of disabled admin accounts
     if (disabledList.includes(cleanInput)) {
@@ -1077,7 +1204,7 @@ exports.verifyOtp = async (req, res, next) => {
     }
 
     const user = await User.findOne(query).select(
-      "+resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId"
+      "+resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId",
     );
 
     if (!user || !user.resetPasswordOtp || !user.resetPasswordOtpExpire) {
@@ -1093,9 +1220,15 @@ exports.verifyOtp = async (req, res, next) => {
     }
 
     // Role validation if expectedRole is passed
-    const expectedRole = (req.body.expectedRole || req.body.role || "").toUpperCase().trim();
+    const expectedRole = (req.body.expectedRole || req.body.role || "")
+      .toUpperCase()
+      .trim();
     if (expectedRole === "ADMIN" || expectedRole === "SUPER_ADMIN") {
-      const isAdminUser = user.role === "ADMIN" || user.role === "SUPER_ADMIN" || user.employeeId === "EMP001" || isSuper;
+      const isAdminUser =
+        user.role === "ADMIN" ||
+        user.role === "SUPER_ADMIN" ||
+        user.employeeId === "EMP001" ||
+        isSuper;
       if (!isAdminUser) {
         return res.status(403).json({
           success: false,
@@ -1103,11 +1236,16 @@ exports.verifyOtp = async (req, res, next) => {
         });
       }
     } else if (expectedRole === "EMPLOYEE") {
-      const isAdminUser = user.role === "ADMIN" || user.role === "SUPER_ADMIN" || user.employeeId === "EMP001" || isSuper;
+      const isAdminUser =
+        user.role === "ADMIN" ||
+        user.role === "SUPER_ADMIN" ||
+        user.employeeId === "EMP001" ||
+        isSuper;
       if (isAdminUser) {
         return res.status(403).json({
           success: false,
-          message: "Admin accounts cannot be reset through the employee portal.",
+          message:
+            "Admin accounts cannot be reset through the employee portal.",
         });
       }
     }
@@ -1132,19 +1270,23 @@ exports.verifyOtp = async (req, res, next) => {
       await user.save();
       return res.status(400).json({
         success: false,
-        message: "Too many incorrect attempts. This verification code has been invalidated. Please request a new OTP.",
+        message:
+          "Too many incorrect attempts. This verification code has been invalidated. Please request a new OTP.",
       });
     }
 
     // Verify OTP hash using timing-safe comparison
-    const inputHash = crypto.createHash("sha256").update(cleanOtp).digest("hex");
+    const inputHash = crypto
+      .createHash("sha256")
+      .update(cleanOtp)
+      .digest("hex");
     const storedHash = user.resetPasswordOtp;
 
     let isMatch = false;
     try {
       isMatch = crypto.timingSafeEqual(
         Buffer.from(inputHash, "hex"),
-        Buffer.from(storedHash, "hex")
+        Buffer.from(storedHash, "hex"),
       );
     } catch (e) {
       isMatch = false;
@@ -1161,9 +1303,10 @@ exports.verifyOtp = async (req, res, next) => {
       await user.save();
       return res.status(400).json({
         success: false,
-        message: remaining > 0
-          ? `Invalid verification code. ${remaining} attempt(s) remaining.`
-          : "Too many incorrect attempts. Please request a new OTP.",
+        message:
+          remaining > 0
+            ? `Invalid verification code. ${remaining} attempt(s) remaining.`
+            : "Too many incorrect attempts. Please request a new OTP.",
       });
     }
 
@@ -1175,7 +1318,10 @@ exports.verifyOtp = async (req, res, next) => {
 
     // Issue single-use short-lived reset token (valid for 15 minutes)
     const resetToken = crypto.randomBytes(32).toString("hex");
-    const hashedResetToken = crypto.createHash("sha256").update(resetToken).digest("hex");
+    const hashedResetToken = crypto
+      .createHash("sha256")
+      .update(resetToken)
+      .digest("hex");
     user.resetPasswordToken = hashedResetToken;
     user.resetPasswordTokenExpire = new Date(Date.now() + 15 * 60 * 1000);
 
@@ -1192,7 +1338,7 @@ exports.verifyOtp = async (req, res, next) => {
         userName: user.name,
         userRole: user.role,
         action: "OTP_VERIFIED_SUCCESSFULLY",
-        description: `OTP verified for ${user.email} (${user.role || 'EMP001'}) from IP ${req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown"}`,
+        description: `OTP verified for ${user.email} (${user.role || "EMP001"}) from IP ${req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown"}`,
       }).catch(console.error);
     }
 
@@ -1240,7 +1386,8 @@ exports.resetPassword = async (req, res, next) => {
     if (!resetToken || typeof resetToken !== "string" || !resetToken.trim()) {
       return res.status(400).json({
         success: false,
-        message: "OTP verification is required before resetting your password. Please verify your OTP first.",
+        message:
+          "OTP verification is required before resetting your password. Please verify your OTP first.",
       });
     }
 
@@ -1269,15 +1416,19 @@ exports.resetPassword = async (req, res, next) => {
 
     const genericInvalidMsg = {
       success: false,
-      message: "Invalid or expired password reset session. Please verify your OTP again.",
+      message:
+        "Invalid or expired password reset session. Please verify your OTP again.",
     };
 
     // Locate user by single-use SHA-256 hashed resetPasswordToken
-    const tokenHash = crypto.createHash("sha256").update(resetToken.trim()).digest("hex");
+    const tokenHash = crypto
+      .createHash("sha256")
+      .update(resetToken.trim())
+      .digest("hex");
     const user = await User.findOne({
       resetPasswordToken: tokenHash,
     }).select(
-      "+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId"
+      "+password +resetPasswordOtp +resetPasswordOtpExpire +resetPasswordAttempts +resetPasswordToken +resetPasswordTokenExpire +role +name +status +email +employeeId",
     );
 
     if (!user || !user.resetPasswordToken || !user.resetPasswordTokenExpire) {
@@ -1291,7 +1442,8 @@ exports.resetPassword = async (req, res, next) => {
       await user.save();
       return res.status(400).json({
         success: false,
-        message: "Password reset session has expired. Please request a new verification code.",
+        message:
+          "Password reset session has expired. Please request a new verification code.",
       });
     }
 
@@ -1323,7 +1475,9 @@ exports.resetPassword = async (req, res, next) => {
     }
 
     // Role validation if expectedRole is passed
-    const expectedRole = (req.body.expectedRole || req.body.role || "").toUpperCase().trim();
+    const expectedRole = (req.body.expectedRole || req.body.role || "")
+      .toUpperCase()
+      .trim();
     if (expectedRole === "ADMIN" || expectedRole === "SUPER_ADMIN") {
       const isAdminUser =
         user.role === "ADMIN" ||
@@ -1345,7 +1499,8 @@ exports.resetPassword = async (req, res, next) => {
       if (isAdminUser) {
         return res.status(403).json({
           success: false,
-          message: "Admin accounts cannot be reset through the employee portal.",
+          message:
+            "Admin accounts cannot be reset through the employee portal.",
         });
       }
     }
@@ -1370,7 +1525,8 @@ exports.resetPassword = async (req, res, next) => {
       if (isCompromised) {
         return res.status(400).json({
           success: false,
-          message: "This password has appeared in a known data breach. Please choose a more secure password.",
+          message:
+            "This password has appeared in a known data breach. Please choose a more secure password.",
         });
       }
     } catch (e) {
@@ -1391,10 +1547,12 @@ exports.resetPassword = async (req, res, next) => {
     user.passwordChangedAt = new Date();
     user.refreshTokens = [];
 
-    // Ensure status is active and admin panel enabled
-    if (user.role === "SUPER_ADMIN" || user.role === "ADMIN") {
+    // Ensure status is active; only force admin panel enabled for Super Admin
+    if (user.role === "SUPER_ADMIN") {
       user.status = "ACTIVE";
       user.isAdminPanelEnabled = true;
+    } else if (user.role === "ADMIN") {
+      user.status = "ACTIVE";
     }
 
     await user.save();
@@ -1405,7 +1563,7 @@ exports.resetPassword = async (req, res, next) => {
       userName: user.name,
       userRole: user.role,
       action: "PASSWORD_RESET_SUCCESSFUL",
-      description: `Password reset successfully for ${user.email} (${user.role || 'EMP001'}) from IP ${req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown"}`,
+      description: `Password reset successfully for ${user.email} (${user.role || "EMP001"}) from IP ${req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown"}`,
     }).catch(console.error);
 
     // Send confirmation security alert email
@@ -1413,12 +1571,16 @@ exports.resetPassword = async (req, res, next) => {
       await sendPasswordResetConfirmation(user.email, user.name);
     } catch (confirmErr) {
       // Non-blocking
-      console.warn("Could not send password change confirmation email:", confirmErr.message);
+      console.warn(
+        "Could not send password change confirmation email:",
+        confirmErr.message,
+      );
     }
 
     return res.status(200).json({
       success: true,
-      message: "Password has been reset successfully. You can now log in with your new password.",
+      message:
+        "Password has been reset successfully. You can now log in with your new password.",
     });
   } catch (error) {
     next(error);
@@ -1436,29 +1598,42 @@ exports.changePassword = async (req, res, next) => {
     if (!currentPassword || !newPassword) {
       return res
         .status(400)
-        .json({ success: false, message: "Current password and new password are required." });
+        .json({
+          success: false,
+          message: "Current password and new password are required.",
+        });
     }
 
     if (confirmPassword && newPassword !== confirmPassword) {
       return res
         .status(400)
-        .json({ success: false, message: "New password and confirm password do not match." });
+        .json({
+          success: false,
+          message: "New password and confirm password do not match.",
+        });
     }
 
     if (newPassword.length < 6) {
       return res
         .status(400)
-        .json({ success: false, message: "New password must be at least 6 characters long." });
+        .json({
+          success: false,
+          message: "New password must be at least 6 characters long.",
+        });
     }
 
     const user = await User.findById(req.user._id).select("+password");
     if (!user) {
-      return res.status(404).json({ success: false, message: "User not found." });
+      return res
+        .status(404)
+        .json({ success: false, message: "User not found." });
     }
 
     const isMatch = await user.comparePassword(currentPassword);
     if (!isMatch) {
-      return res.status(401).json({ success: false, message: "Incorrect current password." });
+      return res
+        .status(401)
+        .json({ success: false, message: "Incorrect current password." });
     }
 
     user.password = newPassword;
@@ -1521,6 +1696,8 @@ exports.register = async (req, res, next) => {
       role: "EMPLOYEE",
       employeeId,
       status: "ACTIVE",
+      isAdminPanelEnabled: false,
+      permissions: {},
       department: "General",
       designation: "Employee",
       employeeAppPermissions: {
@@ -1540,7 +1717,11 @@ exports.register = async (req, res, next) => {
 
     const io = req.app.get("io");
     if (io) {
-      io.emit("user_registered", { userId: user._id, name: user.name, role: user.role });
+      io.emit("user_registered", {
+        userId: user._id,
+        name: user.name,
+        role: user.role,
+      });
       io.emit("dashboard_updated", { type: "REGISTER", userId: user._id });
     }
 
@@ -1605,9 +1786,12 @@ exports.requestSuperAdminSetupOtp = async (req, res, next) => {
 
     // Resend cooldown check: 60 seconds
     if (user.resetPasswordOtpLastSent) {
-      const timeSinceLastOtp = Date.now() - user.resetPasswordOtpLastSent.getTime();
+      const timeSinceLastOtp =
+        Date.now() - user.resetPasswordOtpLastSent.getTime();
       if (timeSinceLastOtp < 60 * 1000) {
-        const remainingSeconds = Math.ceil((60 * 1000 - timeSinceLastOtp) / 1000);
+        const remainingSeconds = Math.ceil(
+          (60 * 1000 - timeSinceLastOtp) / 1000,
+        );
         return res.status(429).json({
           success: false,
           message: `Please wait ${remainingSeconds} seconds before requesting a new OTP.`,
@@ -1647,7 +1831,9 @@ exports.requestSuperAdminSetupOtp = async (req, res, next) => {
 exports.refreshToken = async (req, res, next) => {
   try {
     const rawRefreshToken =
-      typeof req.body?.refreshToken === "string" ? req.body.refreshToken.trim() : "";
+      typeof req.body?.refreshToken === "string"
+        ? req.body.refreshToken.trim()
+        : "";
 
     if (!rawRefreshToken) {
       return res.status(401).json({
@@ -1689,10 +1875,14 @@ exports.refreshToken = async (req, res, next) => {
 
     const now = new Date();
     const matchedEntry = (user.refreshTokens || []).find(
-      (t) => t && t.tokenHash === incomingHash
+      (t) => t && t.tokenHash === incomingHash,
     );
 
-    if (!matchedEntry || !matchedEntry.expiresAt || new Date(matchedEntry.expiresAt) <= now) {
+    if (
+      !matchedEntry ||
+      !matchedEntry.expiresAt ||
+      new Date(matchedEntry.expiresAt) <= now
+    ) {
       await User.findByIdAndUpdate(user._id, {
         $pull: { refreshTokens: { tokenHash: incomingHash } },
       });
@@ -1706,7 +1896,8 @@ exports.refreshToken = async (req, res, next) => {
     if (
       user.passwordChangedAt &&
       matchedEntry.createdAt &&
-      new Date(matchedEntry.createdAt).getTime() < user.passwordChangedAt.getTime()
+      new Date(matchedEntry.createdAt).getTime() <
+        user.passwordChangedAt.getTime()
     ) {
       await User.findByIdAndUpdate(user._id, {
         $pull: { refreshTokens: { tokenHash: incomingHash } },
@@ -1727,7 +1918,7 @@ exports.refreshToken = async (req, res, next) => {
         t &&
         t.tokenHash !== incomingHash &&
         t.expiresAt &&
-        new Date(t.expiresAt) > now
+        new Date(t.expiresAt) > now,
     );
     remainingActive.push({
       tokenHash: newRefreshHash,
@@ -1736,7 +1927,9 @@ exports.refreshToken = async (req, res, next) => {
     });
 
     await User.findByIdAndUpdate(user._id, {
-      $set: { refreshTokens: remainingActive.slice(-MAX_ACTIVE_REFRESH_TOKENS) },
+      $set: {
+        refreshTokens: remainingActive.slice(-MAX_ACTIVE_REFRESH_TOKENS),
+      },
     });
 
     return res.status(200).json({
@@ -1757,13 +1950,15 @@ exports.refreshToken = async (req, res, next) => {
 exports.logout = async (req, res, next) => {
   try {
     const rawRefreshToken =
-      typeof req.body?.refreshToken === "string" ? req.body.refreshToken.trim() : "";
+      typeof req.body?.refreshToken === "string"
+        ? req.body.refreshToken.trim()
+        : "";
 
     if (rawRefreshToken) {
       const tokenHash = generateToken.hashToken(rawRefreshToken);
       await User.updateOne(
         { "refreshTokens.tokenHash": tokenHash },
-        { $pull: { refreshTokens: { tokenHash } } }
+        { $pull: { refreshTokens: { tokenHash } } },
       );
     }
 

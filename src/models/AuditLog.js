@@ -43,6 +43,50 @@ const AuditLogSchema = new mongoose.Schema(
     newValue: {
       type: mongoose.Schema.Types.Mixed,
     },
+    attendanceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Attendance',
+      index: true,
+    },
+    targetEmployeeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      index: true,
+    },
+    targetEmployeeCode: {
+      type: String,
+      default: '',
+    },
+    targetEmployeeName: {
+      type: String,
+      default: '',
+    },
+    attendanceDate: {
+      type: String,
+      default: '',
+    },
+    previousStatus: {
+      type: String,
+      default: '',
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+    },
+    deletedByName: {
+      type: String,
+      default: '',
+    },
+    deletedAt: {
+      type: Date,
+    },
+    deletionReason: {
+      type: String,
+      default: '',
+    },
+    metadata: {
+      type: mongoose.Schema.Types.Mixed,
+    },
   },
   {
     timestamps: true,

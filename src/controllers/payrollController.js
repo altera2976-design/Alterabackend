@@ -83,6 +83,7 @@ exports.calculatePayroll = async (req, res, next) => {
         const curAtts = await Attendance.find({
           userId: emp._id,
           date: { $gte: `${month}-01`, $lte: `${month}-${String(totalDays).padStart(2, '0')}` },
+          isDeleted: { $ne: true },
         }).lean();
         const curHash = generateAttendanceSignature(curAtts);
 
