@@ -41,12 +41,16 @@ const startServer = async () => {
   // Create HTTP server
   const server = http.createServer(app);
 
-  // Initialize Socket.IO
+  // Initialize Socket.IO with polling-first fallback to WebSocket (Render proxy compatible)
   const io = new Server(server, {
     cors: {
-      origin: "*", // allow all origins for now
-      methods: ["GET", "POST"]
-    }
+      origin: "*",
+      methods: ["GET", "POST"],
+    },
+    transports: ["polling", "websocket"],
+    allowEIO3: true,
+    pingTimeout: 60000,
+    pingInterval: 25000,
   });
 
   // Make io accessible globally

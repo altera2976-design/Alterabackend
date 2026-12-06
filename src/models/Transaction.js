@@ -172,6 +172,62 @@ const TransactionSchema = new mongoose.Schema(
       default: Date.now,
       index: true,
     },
+    // Employee Advance & Salary Recovery Ledger
+    advanceRecoveryType: {
+      type: String,
+      enum: ['RECOVERABLE', 'NON_RECOVERABLE', null],
+      default: null,
+    },
+    recoveryMode: {
+      type: String,
+      enum: ['CURRENT_PAYROLL', 'NEXT_SALARY', 'PARTIAL', 'CUSTOM', 'NONE'],
+      default: 'NONE',
+    },
+    targetPayrollMonth: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    customRecoveryAmount: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    recoveredAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    remainingBalance: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    recoveryStatus: {
+      type: String,
+      enum: ['PENDING', 'PARTIAL', 'RECOVERED', 'NON_RECOVERABLE', 'NONE'],
+      default: 'NONE',
+    },
+    recoveryHistory: [
+      {
+        payrollId: { type: mongoose.Schema.Types.ObjectId, ref: 'Payroll' },
+        month: { type: String, default: '' },
+        payrollReference: { type: String, default: '' },
+        recoveredAmount: { type: Number, required: true, min: 0 },
+        remainingBalanceAfter: { type: Number, required: true, min: 0 },
+        recoveryMode: { type: String, default: '' },
+        recoveredAt: { type: Date, default: Date.now },
+        recoveredBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        recoveredByName: { type: String, default: '' },
+        notes: { type: String, default: '' },
+      },
+    ],
+    idempotencyKey: {
+      type: String,
+      sparse: true,
+      unique: true,
+      trim: true,
+    },
     timeline: [TransactionTimelineSchema],
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
@@ -187,7 +243,7 @@ const TransactionSchema = new mongoose.Schema(
   }
 );
 
-// Auto-normalize paymentMethod and status to safe values
+// Auto-normalize paymentMethod, status, and advance recovery balances
 TransactionSchema.pre('validate', function (next) {
   if (this.paymentMethod && typeof this.paymentMethod === 'string') {
     const raw = this.paymentMethod.trim();
@@ -244,12 +300,46 @@ TransactionSchema.pre('validate', function (next) {
   } else {
     this.status = 'Completed';
   }
+
+  // Advance Payment recovery ledger normalization
+  if (this.transactionType === 'Advance Payment') {
+    const rawType = String(this.advanceRecoveryType || '').toUpperCase().trim();
+    if (rawType === 'NON_RECOVERABLE' || rawType === 'NON-RECOVERABLE') {
+      this.advanceRecoveryType = 'NON_RECOVERABLE';
+      this.recoveryMode = 'NONE';
+      this.customRecoveryAmount = null;
+      this.recoveredAmount = 0;
+      this.remainingBalance = 0;
+      this.recoveryStatus = 'NON_RECOVERABLE';
+    } else {
+      this.advanceRecoveryType = 'RECOVERABLE';
+      const totalAmt = Math.max(0, Number(this.amount) || 0);
+      const recAmt = Math.min(totalAmt, Math.max(0, Number(this.recoveredAmount) || 0));
+      this.recoveredAmount = recAmt;
+      this.remainingBalance = Math.max(0, totalAmt - recAmt);
+      if (this.remainingBalance <= 0 && totalAmt > 0) {
+        this.recoveryStatus = 'RECOVERED';
+      } else if (recAmt > 0) {
+        this.recoveryStatus = 'PARTIAL';
+      } else {
+        this.recoveryStatus = 'PENDING';
+      }
+      if (!['CURRENT_PAYROLL', 'NEXT_SALARY', 'PARTIAL', 'CUSTOM'].includes(this.recoveryMode)) {
+        this.recoveryMode = 'CURRENT_PAYROLL';
+      }
+      if (this.customRecoveryAmount !== null && this.customRecoveryAmount !== undefined) {
+        this.customRecoveryAmount = Math.min(this.remainingBalance || totalAmt, Math.max(0, Number(this.customRecoveryAmount) || 0));
+      }
+    }
+  }
+
   next();
 });
 
 // Compound indexes for optimization
 TransactionSchema.index({ status: 1, transactionDate: -1 });
 TransactionSchema.index({ employeeId: 1, transactionDate: -1 });
+TransactionSchema.index({ employeeId: 1, transactionType: 1, advanceRecoveryType: 1, recoveryStatus: 1 });
 TransactionSchema.index({ adminId: 1, transactionDate: -1 });
 TransactionSchema.index({ customerId: 1, transactionDate: -1 });
 TransactionSchema.index({ transactionType: 1, status: 1 });

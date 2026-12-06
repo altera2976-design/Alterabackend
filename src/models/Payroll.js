@@ -98,6 +98,37 @@ const PayrollSchema = new mongoose.Schema(
         default: 'PENDING',
       },
     },
+    advanceOverrideAmount: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    recoveryFinalized: {
+      type: Boolean,
+      default: false,
+    },
+    advanceSummary: {
+      totalAdvanceReceived: { type: Number, default: 0 },
+      totalRecoverableAdvance: { type: Number, default: 0 },
+      totalNonRecoverablePayment: { type: Number, default: 0 },
+      totalRecoveredPreviously: { type: Number, default: 0 },
+      advanceRecoveredThisMonth: { type: Number, default: 0 },
+      outstandingAdvanceBalanceBefore: { type: Number, default: 0 },
+      outstandingAdvanceBalanceAfter: { type: Number, default: 0 },
+      recoveries: [
+        {
+          transactionObjectId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction' },
+          transactionId: { type: String, default: '' },
+          payrollReference: { type: String, default: '' },
+          advanceAmount: { type: Number, default: 0 },
+          recoveredAmount: { type: Number, default: 0 },
+          remainingBalanceAfter: { type: Number, default: 0 },
+          recoveryMode: { type: String, default: '' },
+          transactionDate: { type: Date },
+          remarks: { type: String, default: '' },
+        },
+      ],
+    },
     attendanceSnapshotHash: {
       type: String,
       default: '',

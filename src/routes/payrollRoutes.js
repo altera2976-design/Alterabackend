@@ -4,6 +4,7 @@ const { protect, checkPermission } = require('../middleware/auth');
 const payrollController = require('../controllers/payrollController');
 
 // ── CALCULATION & QUERY ROUTES ─────────────────────────────────────────────
+router.get('/my-summary', protect, payrollController.getMySalarySummary);
 router.get('/calculate', protect, checkPermission('payroll', 'view'), payrollController.calculatePayroll);
 router.get('/', protect, checkPermission('payroll', 'view'), payrollController.calculatePayroll);
 router.get('/salaries', protect, checkPermission('payroll', 'view'), payrollController.getAllSalaries);

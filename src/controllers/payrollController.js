@@ -7,6 +7,9 @@ const {
   getPayrollConfig,
   calculateEmployeePayroll,
   generateAttendanceSignature,
+  getEmployeeAdvanceSummary,
+  computeAdvanceRecoveryForMonth,
+  commitAdvanceRecoveriesForPayroll,
 } = require('../services/payrollService');
 const { sendPayslipEmail } = require('../services/emailService');
 const { broadcastEntityChange } = require('../utils/socketSync');
@@ -29,7 +32,7 @@ function formatINR(val) {
  */
 exports.calculatePayroll = async (req, res, next) => {
   try {
-    const { month, recalculate } = req.query;
+    const { month, recalculate, authorizedAdjustment } = req.query;
 
     if (!month || !/^\d{4}-\d{2}$/.test(month)) {
       return res.status(400).json({
@@ -39,6 +42,10 @@ exports.calculatePayroll = async (req, res, next) => {
     }
 
     const config = await getPayrollConfig();
+    const isSuper =
+      (req.user?.role || '').toUpperCase() === 'SUPER_ADMIN' ||
+      (req.user?.email || '').toLowerCase() ===
+        (process.env.SUPER_ADMIN_EMAIL || 'alterakitcheninteriorr@gmail.com').toLowerCase();
 
     // Query active & approved employees with configured salary
     const query = {
@@ -69,12 +76,15 @@ exports.calculatePayroll = async (req, res, next) => {
       // Check if a saved Payroll record exists
       let savedRecord = await Payroll.findOne({ userId: emp._id, month });
 
-      // If approved or paid and not explicitly forced by admin, check for change detection
-      if (
+      // Protect PAID or finalized APPROVED payroll from accidental/unauthorized recalculation
+      const isProtectedFinalized =
         savedRecord &&
-        (savedRecord.status === 'APPROVED' || savedRecord.status === 'PAID') &&
-        recalculate !== 'true'
-      ) {
+        (savedRecord.status === 'PAID' ||
+          (savedRecord.status === 'APPROVED' &&
+            (recalculate !== 'true' ||
+              (savedRecord.recoveryFinalized && !(isSuper && authorizedAdjustment === 'true')))));
+
+      if (isProtectedFinalized) {
         // Check if attendance records changed after approval
         const [yearStr, monthStr] = month.split('-');
         const year = parseInt(yearStr, 10);
@@ -90,7 +100,15 @@ exports.calculatePayroll = async (req, res, next) => {
         const attendanceChangedAfterApproval =
           savedRecord.attendanceSnapshotHash && savedRecord.attendanceSnapshotHash !== curHash;
 
+        const liveAdv = await getEmployeeAdvanceSummary(emp._id);
         const recordObj = savedRecord.toObject();
+        recordObj.advanceSummary = {
+          ...(recordObj.advanceSummary || {}),
+          totalAdvanceReceived: liveAdv.totalAdvanceReceived,
+          totalRecoverableAdvance: liveAdv.totalRecoverableAdvance,
+          totalNonRecoverablePayment: liveAdv.totalNonRecoverablePayment,
+          outstandingAdvanceBalanceAfter: liveAdv.outstandingBalance,
+        };
         recordObj.employee = {
           _id: emp._id,
           name: emp.name,
@@ -105,8 +123,8 @@ exports.calculatePayroll = async (req, res, next) => {
         continue;
       }
 
-      // Calculate fresh payroll metrics
-      const calculated = await calculateEmployeePayroll(emp, month, config);
+      // Calculate fresh payroll metrics (preserving savedRecord override / recovery state)
+      const calculated = await calculateEmployeePayroll(emp, month, config, savedRecord);
 
       if (!savedRecord) {
         savedRecord = new Payroll({
@@ -123,7 +141,7 @@ exports.calculatePayroll = async (req, res, next) => {
           ],
         });
       } else {
-        // Update unapproved record or admin recalculation
+        // Update unapproved record or authorized admin recalculation
         const prevNet = savedRecord.netSalary;
         savedRecord.salaryType = calculated.salaryType;
         savedRecord.perDaySalary = calculated.perDaySalary;
@@ -131,11 +149,12 @@ exports.calculatePayroll = async (req, res, next) => {
         savedRecord.earnings = calculated.earnings;
         savedRecord.deductions = calculated.deductions;
         savedRecord.netSalary = calculated.netSalary;
+        savedRecord.advanceSummary = calculated.advanceSummary;
         savedRecord.proRata = calculated.proRata;
         savedRecord.attendanceSnapshotHash = calculated.attendanceSnapshotHash;
 
-        if (recalculate === 'true' && savedRecord.status === 'APPROVED') {
-          savedRecord.status = 'CALCULATED'; // Reset approval if explicitly recalculated
+        if (recalculate === 'true' && savedRecord.status === 'APPROVED' && !savedRecord.recoveryFinalized) {
+          savedRecord.status = 'CALCULATED';
         }
 
         savedRecord.auditLog.push({
@@ -227,7 +246,7 @@ exports.getEmployeeSalaryDetail = async (req, res, next) => {
 
     let payrollRecord = await Payroll.findOne({ userId: id, month: selectedMonth });
 
-    // If not found, compute live
+    // If not found, compute live; if draft/calculated, keep live synced
     if (!payrollRecord) {
       const config = await getPayrollConfig();
       const calculated = await calculateEmployeePayroll(employee, selectedMonth, config);
@@ -235,13 +254,106 @@ exports.getEmployeeSalaryDetail = async (req, res, next) => {
         ...calculated,
         status: 'CALCULATED',
       });
+    } else if (!['APPROVED', 'PAID'].includes(payrollRecord.status)) {
+      const config = await getPayrollConfig();
+      const calculated = await calculateEmployeePayroll(employee, selectedMonth, config, payrollRecord);
+      payrollRecord.perDaySalary = calculated.perDaySalary;
+      payrollRecord.attendanceSummary = calculated.attendanceSummary;
+      payrollRecord.earnings = calculated.earnings;
+      payrollRecord.deductions = calculated.deductions;
+      payrollRecord.netSalary = calculated.netSalary;
+      payrollRecord.advanceSummary = calculated.advanceSummary;
+      payrollRecord.attendanceSnapshotHash = calculated.attendanceSnapshotHash;
+      await payrollRecord.save();
     }
+
+    const advanceLedger = await getEmployeeAdvanceSummary(id);
 
     res.status(200).json({
       success: true,
       month: selectedMonth,
       employee,
       payroll: payrollRecord,
+      advanceLedger: {
+        totalAdvanceReceived: advanceLedger.totalAdvanceReceived,
+        totalRecoverableAdvance: advanceLedger.totalRecoverableAdvance,
+        totalNonRecoverablePayment: advanceLedger.totalNonRecoverablePayment,
+        totalRecovered: advanceLedger.totalRecovered,
+        outstandingBalance: advanceLedger.outstandingBalance,
+        transactions: advanceLedger.transactions.slice().reverse(),
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/payroll/my-summary?month=YYYY-MM
+ * Employee App endpoint: returns logged-in employee's complete salary breakdown,
+ * advance ledger, and recent monthly history (strictly scoped to req.user._id).
+ */
+exports.getMySalarySummary = async (req, res, next) => {
+  try {
+    const selectedMonth =
+      req.query.month && /^\d{4}-\d{2}$/.test(req.query.month)
+        ? req.query.month
+        : `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+
+    const employee = await User.findById(req.user._id).select('-password').lean();
+    if (!employee) {
+      return res.status(404).json({ success: false, message: 'Employee not found.' });
+    }
+
+    let payrollRecord = await Payroll.findOne({ userId: req.user._id, month: selectedMonth });
+    if (!payrollRecord) {
+      const config = await getPayrollConfig();
+      const calculated = await calculateEmployeePayroll(employee, selectedMonth, config);
+      payrollRecord = await Payroll.create({
+        ...calculated,
+        status: 'CALCULATED',
+      });
+    } else if (!['APPROVED', 'PAID'].includes(payrollRecord.status)) {
+      const config = await getPayrollConfig();
+      const calculated = await calculateEmployeePayroll(employee, selectedMonth, config, payrollRecord);
+      payrollRecord.perDaySalary = calculated.perDaySalary;
+      payrollRecord.attendanceSummary = calculated.attendanceSummary;
+      payrollRecord.earnings = calculated.earnings;
+      payrollRecord.deductions = calculated.deductions;
+      payrollRecord.netSalary = calculated.netSalary;
+      payrollRecord.advanceSummary = calculated.advanceSummary;
+      payrollRecord.attendanceSnapshotHash = calculated.attendanceSnapshotHash;
+      await payrollRecord.save();
+    }
+
+    const advanceLedger = await getEmployeeAdvanceSummary(req.user._id);
+    const recentPayrolls = await Payroll.find({ userId: req.user._id })
+      .sort({ month: -1 })
+      .limit(12)
+      .lean();
+
+    const perDay = payrollRecord.perDaySalary || 0;
+    const absentDays = payrollRecord.attendanceSummary?.absentDays || 0;
+    const absentDeduction = Math.round(absentDays * perDay);
+
+    res.status(200).json({
+      success: true,
+      month: selectedMonth,
+      employee,
+      payroll: {
+        ...payrollRecord.toObject(),
+        absentDeduction,
+      },
+      advanceSummary: {
+        totalAdvanceReceived: advanceLedger.totalAdvanceReceived,
+        totalRecoverableAdvance: advanceLedger.totalRecoverableAdvance,
+        totalNonRecoverablePayment: advanceLedger.totalNonRecoverablePayment,
+        totalRecovered: advanceLedger.totalRecovered,
+        outstandingBalance: advanceLedger.outstandingBalance,
+        advanceRecoveredThisMonth: payrollRecord.deductions?.advance || 0,
+        transactions: advanceLedger.transactions.slice().reverse(),
+      },
+      recentPayrolls,
     });
   } catch (error) {
     next(error);
@@ -268,6 +380,10 @@ exports.approvePayroll = async (req, res, next) => {
     const records = await Payroll.find(filter);
 
     for (const record of records) {
+      // Idempotently commit recoverable advances once on approval (prevents duplicate deductions)
+      if (!record.recoveryFinalized) {
+        await commitAdvanceRecoveriesForPayroll(record, req.user);
+      }
       record.status = 'APPROVED';
       record.approvedBy = req.user._id;
       record.approvedAt = new Date();
@@ -276,7 +392,7 @@ exports.approvePayroll = async (req, res, next) => {
         performedBy: req.user._id,
         performedByName: req.user.name,
         timestamp: new Date(),
-        details: `Approved payroll for ${month} by ${req.user.name}`,
+        details: `Approved & finalized payroll for ${month} by ${req.user.name}. Advance recovered: ${formatINR(record.deductions?.advance || 0)}`,
       });
       await record.save();
     }
@@ -287,6 +403,15 @@ exports.approvePayroll = async (req, res, next) => {
         month,
         approvedBy: req.user.name,
         count: records.length,
+      });
+      records.forEach((r) => {
+        if ((r.deductions?.advance || 0) > 0) {
+          io.emit('advance_updated', {
+            employeeId: r.userId?.toString(),
+            month,
+            recoveredAmount: r.deductions?.advance || 0,
+          });
+        }
       });
     }
 
@@ -317,6 +442,11 @@ exports.markPayrollPaid = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Payroll record not found.' });
     }
 
+    // Idempotently finalize advance recoveries if admin paid directly without separate approve call
+    if (!payroll.recoveryFinalized) {
+      await commitAdvanceRecoveriesForPayroll(payroll, req.user);
+    }
+
     const amount = paidAmount !== undefined ? Number(paidAmount) : payroll.netSalary;
 
     payroll.status = 'PAID';
@@ -344,9 +474,16 @@ exports.markPayrollPaid = async (req, res, next) => {
     if (io) {
       io.emit('salary_paid', {
         payrollId: payroll._id,
+        employeeId: payroll.userId?._id?.toString() || payroll.userId?.toString(),
         employeeName: payroll.userId?.name,
+        month: payroll.month,
         amount,
         paymentMethod,
+      });
+      io.emit('advance_updated', {
+        employeeId: payroll.userId?._id?.toString() || payroll.userId?.toString(),
+        month: payroll.month,
+        recoveredAmount: payroll.deductions?.advance || 0,
       });
     }
 
@@ -722,6 +859,21 @@ exports.updatePayrollRecord = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Payroll record not found.' });
     }
 
+    // Protect finalized (APPROVED with committed recovery or PAID) payroll from unauthorized edits
+    const isFinalized = payroll.status === 'PAID' || (payroll.status === 'APPROVED' && payroll.recoveryFinalized);
+    const isSuper =
+      (req.user?.role || '').toUpperCase() === 'SUPER_ADMIN' ||
+      (req.user?.email || '').toLowerCase() ===
+        (process.env.SUPER_ADMIN_EMAIL || 'alterakitcheninteriorr@gmail.com').toLowerCase();
+
+    if (isFinalized && !(isSuper && req.body.authorizedAdjustment === true)) {
+      return res.status(403).json({
+        success: false,
+        isProtected: true,
+        message: `Finalized payroll (${payroll.status}) is locked against unauthorized edits. Super Admin authorized adjustment is required.`,
+      });
+    }
+
     const previousSnapshot = {
       status: payroll.status,
       earnings: { ...payroll.earnings.toObject?.() || payroll.earnings },
@@ -736,6 +888,7 @@ exports.updatePayrollRecord = async (req, res, next) => {
       deductions,
       payment,
       attendanceSummary,
+      advanceOverrideAmount,
       notes,
     } = req.body;
 
@@ -753,6 +906,22 @@ exports.updatePayrollRecord = async (req, res, next) => {
         ...payroll.deductions.toObject(),
         ...deductions,
       };
+    }
+
+    // If admin explicitly set advance recovery override on an unfinalized payroll, clamp & recompute FIFO allocations
+    if (advanceOverrideAmount !== undefined && !payroll.recoveryFinalized) {
+      const empId = payroll.userId?._id || payroll.userId;
+      payroll.advanceOverrideAmount =
+        advanceOverrideAmount === null || advanceOverrideAmount === ''
+          ? null
+          : Math.max(0, Number(advanceOverrideAmount) || 0);
+      const recomputed = await computeAdvanceRecoveryForMonth(
+        { _id: empId },
+        payroll.month,
+        payroll
+      );
+      payroll.deductions.advance = recomputed.advanceDeduction;
+      payroll.advanceSummary = recomputed.advanceSummary;
     }
 
     // Merge attendanceSummary

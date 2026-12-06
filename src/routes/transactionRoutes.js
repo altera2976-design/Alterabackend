@@ -1,17 +1,23 @@
 const express = require('express');
 const router = express.Router();
-const { protect, checkPermission } = require('../middleware/auth');
+const { protect, authorize, checkPermission } = require('../middleware/auth');
 const transactionController = require('../controllers/transactionController');
 
 // Require authentication for all transaction routes
 router.use(protect);
 
+// Employee self-service Advance History & Admin Advance Management (registered before /:id)
+router.get('/my-advances', transactionController.getMyAdvances);
+router.get('/employee-advance-summary/:employeeId', transactionController.getEmployeeAdvanceSummaryHandler);
+router.post('/employee-advance', authorize('ADMIN', 'SUPER_ADMIN'), transactionController.createEmployeeAdvance);
+
 // Summary & Export endpoints
 router.get('/summary', checkPermission('transactions', 'view'), transactionController.getTransactionSummary);
 router.get('/export', checkPermission('transactions', 'export'), transactionController.exportTransactions);
 
-// Specific transaction timeline
+// Specific transaction timeline & recovery settings
 router.get('/:id/timeline', checkPermission('transactions', 'view'), transactionController.getTransactionTimeline);
+router.patch('/:id/recovery-settings', authorize('ADMIN', 'SUPER_ADMIN'), transactionController.updateAdvanceRecoverySettings);
 
 // Refund transaction
 router.post('/:id/refund', checkPermission('transactions', 'edit'), transactionController.refundTransaction);

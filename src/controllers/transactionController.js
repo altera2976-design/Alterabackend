@@ -8,6 +8,7 @@ const {
   generateTransactionId,
   calculateTransactionTotals,
 } = require("../services/transactionService");
+const { getEmployeeAdvanceSummary } = require("../services/payrollService");
 
 /**
  * Build permission-scoped query for authenticated user
@@ -346,6 +347,11 @@ exports.createTransaction = async (req, res, next) => {
       notes,
       mobileNumber,
       transactionDate,
+      advanceRecoveryType,
+      recoveryMode,
+      targetPayrollMonth,
+      customRecoveryAmount,
+      idempotencyKey,
     } = req.body;
 
     if (!amount || isNaN(amount) || Number(amount) <= 0) {
@@ -355,6 +361,19 @@ exports.createTransaction = async (req, res, next) => {
           success: false,
           message: "Valid transaction amount is required.",
         });
+    }
+
+    if (idempotencyKey && String(idempotencyKey).trim()) {
+      const existingKey = await Transaction.findOne({
+        idempotencyKey: String(idempotencyKey).trim(),
+      }).lean();
+      if (existingKey) {
+        return res.status(409).json({
+          success: false,
+          message: `Duplicate request prevented (${existingKey.transactionId}).`,
+          existingTransaction: existingKey,
+        });
+      }
     }
 
     // Duplicate transaction check via referenceId
@@ -465,15 +484,30 @@ exports.createTransaction = async (req, res, next) => {
     }
 
     const initStatus = status || "Completed";
+    const resolvedType = transactionType || "Payment Received";
+    const isAdvanceTx = resolvedType === "Advance Payment";
+    const resolvedRecoveryType = isAdvanceTx
+      ? String(advanceRecoveryType || "RECOVERABLE").toUpperCase() === "NON_RECOVERABLE"
+        ? "NON_RECOVERABLE"
+        : "RECOVERABLE"
+      : null;
+
+    if (isAdvanceTx && !resolvedEmployeeId) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid Employee is required for Advance Payment.",
+      });
+    }
 
     const newTransaction = new Transaction({
       transactionId,
       referenceId: referenceId ? referenceId.trim() : "",
+      idempotencyKey: idempotencyKey ? String(idempotencyKey).trim() : undefined,
       userId: req.user?._id,
       employeeId:
         resolvedEmployeeId ||
         (req.user?.role === "EMPLOYEE" ? req.user._id : undefined),
-      employeeName: resolvedEmployeeName || req.user?.name || "",
+      employeeName: resolvedEmployeeName || (isAdvanceTx ? "" : req.user?.name || ""),
       adminId:
         resolvedAdminId ||
         (req.user?.role === "ADMIN" ? req.user._id : undefined),
@@ -485,7 +519,7 @@ exports.createTransaction = async (req, res, next) => {
       quotationRef: resolvedQuotationRef,
       invoiceId: resolvedInvoiceId,
       invoiceRef: resolvedInvoiceRef,
-      transactionType: transactionType || "Payment Received",
+      transactionType: resolvedType,
       paymentMethod: paymentMethod || "UPI",
       amount: Number(amount),
       currency: currency || "INR",
@@ -494,6 +528,22 @@ exports.createTransaction = async (req, res, next) => {
       notes: notes ? notes.trim() : "",
       mobileNumber: mobileNumber ? mobileNumber.trim() : "",
       transactionDate: transactionDate ? new Date(transactionDate) : new Date(),
+      ...(isAdvanceTx
+        ? {
+            advanceRecoveryType: resolvedRecoveryType,
+            recoveryMode:
+              resolvedRecoveryType === "NON_RECOVERABLE"
+                ? "NONE"
+                : recoveryMode || "CURRENT_PAYROLL",
+            targetPayrollMonth: targetPayrollMonth ? String(targetPayrollMonth).trim() : "",
+            customRecoveryAmount:
+              customRecoveryAmount !== undefined && customRecoveryAmount !== null && customRecoveryAmount !== ""
+                ? Math.max(0, Number(customRecoveryAmount))
+                : null,
+            recoveredAmount: 0,
+            remainingBalance: resolvedRecoveryType === "RECOVERABLE" ? Number(amount) : 0,
+          }
+        : {}),
       createdBy: req.user?._id,
       createdByName: req.user?.name || "System",
       timeline: [
@@ -503,7 +553,9 @@ exports.createTransaction = async (req, res, next) => {
           changedBy: req.user?._id,
           changedByName: req.user?.name || "System",
           changedAt: new Date(),
-          reason: "Transaction created.",
+          reason: isAdvanceTx
+            ? `Advance (${resolvedRecoveryType === "NON_RECOVERABLE" ? "Non-Recoverable Payment" : "Recoverable Advance"}) created.`
+            : "Transaction created.",
         },
       ],
     });
@@ -513,7 +565,7 @@ exports.createTransaction = async (req, res, next) => {
     // Populate references before sending response so frontend immediately has all data
     const populatedTransaction = await Transaction.findById(newTransaction._id)
       .populate("userId", "name email phone role")
-      .populate("employeeId", "name email phone department designation")
+      .populate("employeeId", "name email phone employeeId department designation")
       .populate("adminId", "name email phone")
       .populate("customerId", "name company phone email gstin")
       .populate("quotationId", "quotationNumber projectTitle pricing")
@@ -528,13 +580,29 @@ exports.createTransaction = async (req, res, next) => {
         transactionId: newTransaction.transactionId,
         amount: newTransaction.amount,
         status: newTransaction.status,
+        transactionType: newTransaction.transactionType,
+        employeeId: newTransaction.employeeId,
       });
+      if (isAdvanceTx && newTransaction.employeeId) {
+        io.emit("advance_updated", {
+          employeeId: newTransaction.employeeId.toString(),
+          transactionId: newTransaction.transactionId,
+          advanceRecoveryType: newTransaction.advanceRecoveryType,
+          amount: newTransaction.amount,
+        });
+      }
+    }
+
+    let advanceSummary = null;
+    if (isAdvanceTx && newTransaction.employeeId) {
+      advanceSummary = await getEmployeeAdvanceSummary(newTransaction.employeeId);
     }
 
     res.status(201).json({
       success: true,
       message: `Transaction ${newTransaction.transactionId} created successfully.`,
       data: populatedTransaction || newTransaction,
+      ...(advanceSummary ? { advanceSummary } : {}),
     });
   } catch (error) {
     next(error);
@@ -886,6 +954,386 @@ exports.deleteTransaction = async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: `Transaction ${transaction.transactionId} deleted successfully.`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/transactions/my-advances
+ * Employee endpoint: strictly returns only the logged-in employee's Advance History & balances
+ */
+exports.getMyAdvances = async (req, res, next) => {
+  try {
+    const summary = await getEmployeeAdvanceSummary(req.user._id);
+    res.status(200).json({
+      success: true,
+      employeeId: req.user._id,
+      employeeName: req.user.name,
+      summary: {
+        totalAdvanceReceived: summary.totalAdvanceReceived,
+        totalRecoverableAdvance: summary.totalRecoverableAdvance,
+        totalNonRecoverablePayment: summary.totalNonRecoverablePayment,
+        totalRecovered: summary.totalRecovered,
+        outstandingBalance: summary.outstandingBalance,
+      },
+      data: summary.transactions.slice().reverse(), // latest first for display
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/transactions/employee-advance-summary/:employeeId
+ * Admin or self endpoint to inspect an employee's advance ledger & outstanding balance
+ */
+exports.getEmployeeAdvanceSummaryHandler = async (req, res, next) => {
+  try {
+    const { employeeId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(employeeId)) {
+      return res.status(400).json({ success: false, message: "Invalid employee ID." });
+    }
+
+    const roleUpper = (req.user?.role || "").toUpperCase();
+    const isAdmin = roleUpper === "ADMIN" || roleUpper === "SUPER_ADMIN";
+    if (!isAdmin && req.user._id.toString() !== employeeId) {
+      return res.status(403).json({ success: false, message: "Not authorized to inspect another employee's advance ledger." });
+    }
+
+    const emp = await User.findById(employeeId).select("name email employeeId department designation salary").lean();
+    if (!emp) {
+      return res.status(404).json({ success: false, message: "Employee not found." });
+    }
+
+    const summary = await getEmployeeAdvanceSummary(employeeId);
+    res.status(200).json({
+      success: true,
+      employee: emp,
+      summary: {
+        totalAdvanceReceived: summary.totalAdvanceReceived,
+        totalRecoverableAdvance: summary.totalRecoverableAdvance,
+        totalNonRecoverablePayment: summary.totalNonRecoverablePayment,
+        totalRecovered: summary.totalRecovered,
+        outstandingBalance: summary.outstandingBalance,
+      },
+      data: summary.transactions.slice().reverse(),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /api/transactions/employee-advance
+ * Super Admin / Authorized Admin endpoint to issue an employee advance (Recoverable or Non-Recoverable).
+ * Multiple advances to the same employee within 1-2 days (or same day) are always permitted.
+ */
+exports.createEmployeeAdvance = async (req, res, next) => {
+  try {
+    const {
+      employeeId,
+      amount,
+      transactionDate,
+      paymentMethod,
+      remarks,
+      notes,
+      description,
+      advanceRecoveryType,
+      recoveryMode,
+      targetPayrollMonth,
+      customRecoveryAmount,
+      referenceId,
+      idempotencyKey,
+    } = req.body;
+
+    if (!employeeId || !mongoose.Types.ObjectId.isValid(employeeId)) {
+      return res.status(400).json({ success: false, message: "Valid employeeId is required." });
+    }
+
+    const emp = await User.findById(employeeId).select("name email employeeId department designation salary").lean();
+    if (!emp) {
+      return res.status(404).json({ success: false, message: "Employee not found." });
+    }
+
+    const numAmount = Number(amount);
+    if (!amount || isNaN(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Valid advance amount (> 0) is required." });
+    }
+
+    const normalizedType = String(advanceRecoveryType || "").toUpperCase().trim();
+    if (!["RECOVERABLE", "NON_RECOVERABLE"].includes(normalizedType)) {
+      return res.status(400).json({
+        success: false,
+        message: "Recovery type is mandatory: select RECOVERABLE or NON_RECOVERABLE.",
+      });
+    }
+
+    if (idempotencyKey && String(idempotencyKey).trim()) {
+      const existingKey = await Transaction.findOne({ idempotencyKey: String(idempotencyKey).trim() }).lean();
+      if (existingKey) {
+        return res.status(409).json({
+          success: false,
+          message: `Duplicate request prevented (${existingKey.transactionId}).`,
+          existingTransaction: existingKey,
+        });
+      }
+    }
+
+    if (referenceId && String(referenceId).trim()) {
+      const existingRef = await Transaction.findOne({ referenceId: String(referenceId).trim() }).lean();
+      if (existingRef) {
+        return res.status(409).json({
+          success: false,
+          message: `Reference ID ${referenceId} already exists (${existingRef.transactionId}).`,
+          existingTransaction: existingRef,
+        });
+      }
+    }
+
+    const allowedModes = ["CURRENT_PAYROLL", "NEXT_SALARY", "PARTIAL", "CUSTOM"];
+    const resolvedMode =
+      normalizedType === "NON_RECOVERABLE"
+        ? "NONE"
+        : allowedModes.includes(String(recoveryMode || "").toUpperCase())
+        ? String(recoveryMode).toUpperCase()
+        : "CURRENT_PAYROLL";
+
+    let resolvedCustomAmt = null;
+    if (resolvedMode === "PARTIAL" || resolvedMode === "CUSTOM") {
+      if (customRecoveryAmount !== undefined && customRecoveryAmount !== null && customRecoveryAmount !== "") {
+        resolvedCustomAmt = Math.min(numAmount, Math.max(0, Number(customRecoveryAmount) || 0));
+      }
+    }
+
+    const parsedDate = transactionDate ? new Date(transactionDate) : new Date();
+    const txMonth = `${parsedDate.getUTCFullYear()}-${String(parsedDate.getUTCMonth() + 1).padStart(2, "0")}`;
+    let resolvedTargetMonth = targetPayrollMonth ? String(targetPayrollMonth).trim() : "";
+    if (!resolvedTargetMonth && resolvedMode === "NEXT_SALARY") {
+      const next = new Date(Date.UTC(parsedDate.getUTCFullYear(), parsedDate.getUTCMonth() + 1, 1));
+      resolvedTargetMonth = `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, "0")}`;
+    } else if (!resolvedTargetMonth && resolvedMode === "CURRENT_PAYROLL") {
+      resolvedTargetMonth = txMonth;
+    }
+
+    const finalRemarks = String(remarks || notes || description || "").trim();
+    const transactionId = await generateTransactionId();
+
+    const newTx = new Transaction({
+      transactionId,
+      referenceId: referenceId ? String(referenceId).trim() : "",
+      idempotencyKey: idempotencyKey ? String(idempotencyKey).trim() : undefined,
+      userId: req.user._id,
+      employeeId: emp._id,
+      employeeName: emp.name,
+      adminId: req.user._id,
+      adminName: req.user.name,
+      transactionType: "Advance Payment",
+      paymentMethod: paymentMethod || "CASH",
+      amount: numAmount,
+      currency: "INR",
+      status: "Completed",
+      description:
+        finalRemarks ||
+        `${normalizedType === "NON_RECOVERABLE" ? "Non-Recoverable Payment" : "Recoverable Advance"} to ${emp.name}`,
+      notes: finalRemarks,
+      transactionDate: parsedDate,
+      advanceRecoveryType: normalizedType,
+      recoveryMode: resolvedMode,
+      targetPayrollMonth: resolvedTargetMonth,
+      customRecoveryAmount: resolvedCustomAmt,
+      recoveredAmount: 0,
+      remainingBalance: normalizedType === "RECOVERABLE" ? numAmount : 0,
+      recoveryStatus: normalizedType === "RECOVERABLE" ? "PENDING" : "NON_RECOVERABLE",
+      createdBy: req.user._id,
+      createdByName: req.user.name,
+      timeline: [
+        {
+          previousStatus: "",
+          newStatus: "Completed",
+          changedBy: req.user._id,
+          changedByName: req.user.name,
+          changedAt: new Date(),
+          reason: `Employee advance (${normalizedType}) of ₹${numAmount} issued by ${req.user.name}.${finalRemarks ? ` Remarks: ${finalRemarks}` : ""}`,
+        },
+      ],
+    });
+
+    await newTx.save();
+
+    const populated = await Transaction.findById(newTx._id)
+      .populate("employeeId", "name email phone employeeId department designation")
+      .populate("createdBy", "name email")
+      .lean();
+
+    const summary = await getEmployeeAdvanceSummary(emp._id);
+
+    try {
+      const AuditLog = require("../models/AuditLog");
+      await AuditLog.create({
+        userId: req.user._id,
+        userName: req.user.name,
+        userRole: req.user.role,
+        action: "EMPLOYEE_ADVANCE_CREATED",
+        description: `Issued ₹${numAmount} (${normalizedType}) advance (${transactionId}) to ${emp.name} (${emp.employeeId || emp._id})`,
+        newValue: {
+          transactionId,
+          employeeId: emp._id,
+          amount: numAmount,
+          advanceRecoveryType: normalizedType,
+          recoveryMode: resolvedMode,
+          outstandingBalance: summary.outstandingBalance,
+        },
+      });
+    } catch (auditErr) {
+      console.warn("AuditLog warning in createEmployeeAdvance:", auditErr.message);
+    }
+
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("transaction_created", {
+        id: newTx._id,
+        transactionId: newTx.transactionId,
+        amount: newTx.amount,
+        status: newTx.status,
+        transactionType: newTx.transactionType,
+        employeeId: emp._id.toString(),
+      });
+      io.emit("advance_updated", {
+        employeeId: emp._id.toString(),
+        transactionId: newTx.transactionId,
+        advanceRecoveryType: normalizedType,
+        amount: numAmount,
+        outstandingBalance: summary.outstandingBalance,
+      });
+    }
+
+    res.status(201).json({
+      success: true,
+      message: `Advance ${transactionId} (₹${numAmount}) recorded for ${emp.name}.`,
+      data: populated || newTx,
+      summary: {
+        totalAdvanceReceived: summary.totalAdvanceReceived,
+        totalRecoverableAdvance: summary.totalRecoverableAdvance,
+        totalNonRecoverablePayment: summary.totalNonRecoverablePayment,
+        totalRecovered: summary.totalRecovered,
+        outstandingBalance: summary.outstandingBalance,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * PATCH /api/transactions/:id/recovery-settings
+ * Update recovery settings (mode, target month, custom amount, or type) for an Advance Payment
+ */
+exports.updateAdvanceRecoverySettings = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid Transaction ID." });
+    }
+
+    const tx = await Transaction.findById(id);
+    if (!tx || tx.transactionType !== "Advance Payment") {
+      return res.status(404).json({ success: false, message: "Advance transaction not found." });
+    }
+
+    if ((tx.recoveredAmount || 0) >= (tx.amount || 0) && tx.advanceRecoveryType === "RECOVERABLE") {
+      return res.status(400).json({
+        success: false,
+        message: "This advance has already been fully recovered and cannot be modified.",
+      });
+    }
+
+    const { advanceRecoveryType, recoveryMode, targetPayrollMonth, customRecoveryAmount, remarks, notes } = req.body;
+
+    if (advanceRecoveryType) {
+      const nextType = String(advanceRecoveryType).toUpperCase().trim();
+      if (!["RECOVERABLE", "NON_RECOVERABLE"].includes(nextType)) {
+        return res.status(400).json({ success: false, message: "Invalid advanceRecoveryType." });
+      }
+      if (nextType === "NON_RECOVERABLE" && (tx.recoveredAmount || 0) > 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot convert to Non-Recoverable after salary recovery has already started.",
+        });
+      }
+      tx.advanceRecoveryType = nextType;
+    }
+
+    if (tx.advanceRecoveryType === "NON_RECOVERABLE") {
+      tx.recoveryMode = "NONE";
+      tx.customRecoveryAmount = null;
+      tx.remainingBalance = 0;
+      tx.recoveryStatus = "NON_RECOVERABLE";
+    } else {
+      if (recoveryMode) {
+        const modeUpper = String(recoveryMode).toUpperCase().trim();
+        if (["CURRENT_PAYROLL", "NEXT_SALARY", "PARTIAL", "CUSTOM"].includes(modeUpper)) {
+          tx.recoveryMode = modeUpper;
+        }
+      }
+      if (targetPayrollMonth !== undefined) {
+        tx.targetPayrollMonth = String(targetPayrollMonth || "").trim();
+      }
+      if (customRecoveryAmount !== undefined) {
+        const rem = Math.max(0, Number(tx.amount || 0) - Number(tx.recoveredAmount || 0));
+        tx.customRecoveryAmount =
+          customRecoveryAmount === null || customRecoveryAmount === ""
+            ? null
+            : Math.min(rem, Math.max(0, Number(customRecoveryAmount) || 0));
+      }
+      tx.remainingBalance = Math.max(0, Number(tx.amount || 0) - Number(tx.recoveredAmount || 0));
+      tx.recoveryStatus =
+        tx.remainingBalance <= 0 ? "RECOVERED" : (tx.recoveredAmount || 0) > 0 ? "PARTIAL" : "PENDING";
+    }
+
+    const noteText = remarks !== undefined ? remarks : notes;
+    if (noteText !== undefined) {
+      tx.notes = String(noteText || "").trim();
+    }
+
+    tx.timeline.push({
+      previousStatus: tx.status,
+      newStatus: tx.status,
+      changedBy: req.user._id,
+      changedByName: req.user.name,
+      changedAt: new Date(),
+      reason: `Recovery settings updated by ${req.user.name}: type=${tx.advanceRecoveryType}, mode=${tx.recoveryMode}${tx.customRecoveryAmount != null ? `, customAmt=₹${tx.customRecoveryAmount}` : ""}.`,
+    });
+
+    await tx.save();
+
+    const summary = tx.employeeId ? await getEmployeeAdvanceSummary(tx.employeeId) : null;
+    const io = req.app.get("io");
+    if (io && tx.employeeId) {
+      io.emit("advance_updated", {
+        employeeId: tx.employeeId.toString(),
+        transactionId: tx.transactionId,
+        advanceRecoveryType: tx.advanceRecoveryType,
+        outstandingBalance: summary?.outstandingBalance ?? tx.remainingBalance,
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Advance recovery settings updated for ${tx.transactionId}.`,
+      data: tx,
+      ...(summary
+        ? {
+            summary: {
+              totalAdvanceReceived: summary.totalAdvanceReceived,
+              totalRecoverableAdvance: summary.totalRecoverableAdvance,
+              totalNonRecoverablePayment: summary.totalNonRecoverablePayment,
+              totalRecovered: summary.totalRecovered,
+              outstandingBalance: summary.outstandingBalance,
+            },
+          }
+        : {}),
     });
   } catch (error) {
     next(error);
