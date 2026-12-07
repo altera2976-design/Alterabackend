@@ -48,33 +48,37 @@ const saveAttachmentFile = async (att, userId, userName) => {
     };
   }
 
-  // If base64 or buffer provided, upload to Google Drive
-  if (att.base64Data || att.base64 || att.buffer) {
+  // If disk path (streamed), base64, or buffer provided, upload to Google Drive
+  if (att.filePath || att.base64Data || att.base64 || att.buffer) {
     try {
       let buffer;
-      if (att.buffer) {
-        buffer = Buffer.from(att.buffer);
-      } else {
-        const rawData = att.base64Data || att.base64;
-        const cleanBase64 = rawData.replace(/^data:[^;]+;base64,/, '');
-        buffer = Buffer.from(cleanBase64, 'base64');
+      if (!att.filePath) {
+        if (att.buffer) {
+          buffer = Buffer.from(att.buffer);
+        } else {
+          const rawData = att.base64Data || att.base64;
+          const cleanBase64 = rawData.replace(/^data:[^;]+;base64,/, '');
+          buffer = Buffer.from(cleanBase64, 'base64');
+        }
+        fileSize = buffer.length;
       }
 
-      fileSize = buffer.length;
-
       const driveRes = await googleDriveService.uploadFileToDrive({
+        filePath: att.filePath,
         buffer,
+        fileSize,
         fileName,
         mimeType: fileType,
         folderType: 'Tasks',
       });
 
+      fileSize = driveRes.fileSize || fileSize;
       driveFileId = driveRes.driveFileId;
       driveUrl = driveRes.driveUrl;
       fileUrl = `/api/files/drive/${driveFileId}`;
     } catch (err) {
       console.error('[taskController] Drive upload error, using local fallback:', err.message);
-      // Fallback local file write if Drive API fails
+      // Fallback local file copy/write if Drive API fails
       try {
         const uploadsDir = path.join(__dirname, '../../uploads/tasks');
         if (!fs.existsSync(uploadsDir)) {
@@ -83,12 +87,17 @@ const saveAttachmentFile = async (att, userId, userName) => {
         const ext = path.extname(fileName) || '';
         const safeName = `task_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${ext}`;
         const filePath = path.join(uploadsDir, safeName);
-        if (att.buffer) {
+        if (att.filePath && fs.existsSync(att.filePath)) {
+          fs.copyFileSync(att.filePath, filePath);
+          fileSize = fs.statSync(filePath).size;
+        } else if (att.buffer) {
           fs.writeFileSync(filePath, Buffer.from(att.buffer));
+          fileSize = fs.statSync(filePath).size;
         } else {
           const rawData = att.base64Data || att.base64;
           const cleanBase64 = rawData.replace(/^data:[^;]+;base64,/, '');
           fs.writeFileSync(filePath, Buffer.from(cleanBase64, 'base64'));
+          fileSize = fs.statSync(filePath).size;
         }
         fileUrl = `uploads/tasks/${safeName}`;
       } catch (localErr) {
@@ -327,6 +336,7 @@ exports.createTask = async (req, res, next) => {
           {
             fileName: file.originalname,
             originalName: file.originalname,
+            filePath: file.path,
             buffer: file.buffer,
             fileType: file.mimetype,
             fileSize: file.size,
@@ -472,6 +482,7 @@ exports.updateTaskProgress = async (req, res, next) => {
           {
             fileName: file.originalname,
             originalName: file.originalname,
+            filePath: file.path,
             buffer: file.buffer,
             fileType: file.mimetype,
             fileSize: file.size,

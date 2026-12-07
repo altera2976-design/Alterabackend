@@ -31,6 +31,105 @@ const fs = require('fs');
 const path = require('path');
 
 /**
+ * Persist a quotation image or attachment via streaming upload to Google Drive
+ * with zero-copy local disk fallback.
+ */
+async function persistQuotationFile(file, cleanName = null, prefix = 'att') {
+  const originalName = cleanName || file.originalname || `file_${Date.now()}`;
+  const mimeType = file.mimetype || 'application/octet-stream';
+
+  try {
+    const driveRes = await googleDriveService.uploadFileToDrive({
+      filePath: file.path,
+      buffer: file.buffer,
+      fileSize: file.size,
+      fileName: originalName,
+      mimeType,
+      folderType: 'Quotations',
+    });
+    return {
+      fileName: driveRes.fileName,
+      originalName,
+      driveFileId: driveRes.driveFileId,
+      driveUrl: driveRes.driveUrl,
+      fileUrl: `/api/files/drive/${driveRes.driveFileId}`,
+      fileType: driveRes.mimeType || mimeType,
+      fileSize: driveRes.fileSize || file.size || 0,
+      folderType: 'Quotations',
+    };
+  } catch (err) {
+    console.error('[QuotationController] Drive upload error, using local fallback:', err.message);
+    const uploadsDir = path.join(__dirname, '../../uploads/quotations');
+    if (!fs.existsSync(uploadsDir)) {
+      fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+    const ext = path.extname(originalName) || '.bin';
+    const safeName = `${prefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${ext}`;
+    const destPath = path.join(uploadsDir, safeName);
+    if (file.path && fs.existsSync(file.path)) {
+      fs.copyFileSync(file.path, destPath);
+    } else if (file.buffer) {
+      fs.writeFileSync(destPath, file.buffer);
+    }
+    const finalSize = fs.existsSync(destPath) ? fs.statSync(destPath).size : (file.size || 0);
+    return {
+      fileName: safeName,
+      originalName,
+      driveFileId: '',
+      driveUrl: '',
+      fileUrl: `/uploads/quotations/${safeName}`,
+      fileType: mimeType,
+      fileSize: finalSize,
+      folderType: 'Quotations',
+    };
+  }
+}
+
+function getUploadedQuotationFiles(reqFiles) {
+  if (!reqFiles) return { imageFiles: [], attachmentFiles: [] };
+  if (Array.isArray(reqFiles)) {
+    return {
+      imageFiles: reqFiles.filter((f) => f.originalname && f.originalname.startsWith('idx_')),
+      attachmentFiles: reqFiles.filter((f) => !f.originalname || !f.originalname.startsWith('idx_')),
+    };
+  }
+  return {
+    imageFiles: Array.isArray(reqFiles.images) ? reqFiles.images : [],
+    attachmentFiles: Array.isArray(reqFiles.attachments) ? reqFiles.attachments : [],
+  };
+}
+
+function deduplicateAttachments(existingList = [], incomingList = [], userId = null) {
+  const seen = new Set();
+  const merged = [];
+
+  for (const raw of [...existingList, ...incomingList]) {
+    if (!raw) continue;
+    const item = typeof raw.toObject === 'function' ? raw.toObject() : { ...raw };
+    const sig = item.driveFileId
+      ? `drive:${item.driveFileId}`
+      : item.fileUrl
+      ? `url:${item.fileUrl}`
+      : `meta:${String(item.originalName || item.fileName || '').toLowerCase()}:${Number(item.fileSize || 0)}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    merged.push({
+      fileName: item.fileName || item.originalName || 'Attachment',
+      originalName: item.originalName || item.fileName || 'Attachment',
+      driveFileId: item.driveFileId || '',
+      driveUrl: item.driveUrl || '',
+      fileUrl: item.fileUrl || '',
+      fileType: item.fileType || 'application/octet-stream',
+      fileSize: Number(item.fileSize || 0),
+      folderType: item.folderType || 'Quotations',
+      uploadedBy: item.uploadedBy || userId || undefined,
+      uploadedAt: item.uploadedAt || new Date(),
+    });
+  }
+  return merged;
+}
+
+/**
  * POST /api/quotations
  * Create a new interior quotation
  */
@@ -45,42 +144,38 @@ exports.createQuotation = async (req, res, next) => {
       }
     }
 
-    if (req.files && req.files.length > 0) {
-      for (const file of req.files) {
-        if (file.originalname && file.originalname.startsWith('idx_')) {
-          const index = parseInt(file.originalname.split('_')[1], 10);
-          if (!isNaN(index) && payloadData.standaloneAccessories && payloadData.standaloneAccessories[index]) {
-            try {
-              const driveRes = await googleDriveService.uploadFileToDrive({
-                buffer: file.buffer,
-                fileName: file.originalname.replace(/^idx_\d+_/, ''),
-                mimeType: file.mimetype,
-                folderType: 'Quotations',
-              });
-              payloadData.standaloneAccessories[index].image = `/api/files/drive/${driveRes.driveFileId}`;
-            } catch (err) {
-              console.error('[QuotationController] Drive upload error, using local fallback:', err.message);
-              try {
-                const uploadsDir = path.join(__dirname, '../../uploads/quotations');
-                if (!fs.existsSync(uploadsDir)) {
-                  fs.mkdirSync(uploadsDir, { recursive: true });
-                }
-                const ext = path.extname(file.originalname) || '.jpg';
-                const safeName = `acc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${ext}`;
-                const filePath = path.join(uploadsDir, safeName);
-                fs.writeFileSync(filePath, file.buffer);
-                // In EMS, typically local files are served via express static from /uploads
-                // Wait, if it's served statically, how is it accessed?
-                // Let's use the standard local path.
-                payloadData.standaloneAccessories[index].image = `/uploads/quotations/${safeName}`;
-              } catch (localErr) {
-                console.error('Failed to write local quotation image fallback:', localErr);
-              }
-            }
+    const { imageFiles, attachmentFiles } = getUploadedQuotationFiles(req.files);
+    const uploadedAttachments = [];
+
+    for (const file of imageFiles) {
+      if (file.originalname && file.originalname.startsWith('idx_')) {
+        const index = parseInt(file.originalname.split('_')[1], 10);
+        if (!isNaN(index) && payloadData.standaloneAccessories && payloadData.standaloneAccessories[index]) {
+          try {
+            const cleanName = file.originalname.replace(/^idx_\d+_/, '');
+            const saved = await persistQuotationFile(file, cleanName, 'acc');
+            payloadData.standaloneAccessories[index].image = saved.fileUrl;
+          } catch (uploadErr) {
+            console.error('Failed to persist quotation accessory image:', uploadErr);
           }
         }
       }
     }
+
+    for (const file of attachmentFiles) {
+      try {
+        const saved = await persistQuotationFile(file, file.originalname, 'att');
+        uploadedAttachments.push({ ...saved, uploadedBy: req.user?._id, uploadedAt: new Date() });
+      } catch (uploadErr) {
+        console.error('Failed to persist quotation attachment:', uploadErr);
+      }
+    }
+
+    const finalAttachments = deduplicateAttachments(
+      Array.isArray(payloadData.attachments) ? payloadData.attachments : [],
+      uploadedAttachments,
+      req.user?._id
+    );
 
     const {
       clientId,
@@ -163,6 +258,7 @@ exports.createQuotation = async (req, res, next) => {
       validUntil: vUntil,
       items: calculatedItems,
       standaloneAccessories: processedStandaloneAccessories,
+      attachments: finalAttachments,
       pricing,
       paymentMilestones: calculatedMilestones,
       termsAndConditions: termsAndConditions && termsAndConditions.length > 0 ? termsAndConditions : globalConfig.termsAndConditions,
@@ -539,37 +635,30 @@ exports.updateQuotation = async (req, res, next) => {
       }
     }
 
-    if (req.files && req.files.length > 0) {
-      for (const file of req.files) {
-        if (file.originalname && file.originalname.startsWith('idx_')) {
-          const index = parseInt(file.originalname.split('_')[1], 10);
-          if (!isNaN(index) && payloadData.standaloneAccessories && payloadData.standaloneAccessories[index]) {
-            try {
-              const driveRes = await googleDriveService.uploadFileToDrive({
-                buffer: file.buffer,
-                fileName: file.originalname.replace(/^idx_\d+_/, ''),
-                mimeType: file.mimetype,
-                folderType: 'Quotations',
-              });
-              payloadData.standaloneAccessories[index].image = `/api/files/drive/${driveRes.driveFileId}`;
-            } catch (err) {
-              console.error('[QuotationController] Drive upload error in update, using local fallback:', err.message);
-              try {
-                const uploadsDir = path.join(__dirname, '../../uploads/quotations');
-                if (!fs.existsSync(uploadsDir)) {
-                  fs.mkdirSync(uploadsDir, { recursive: true });
-                }
-                const ext = path.extname(file.originalname) || '.jpg';
-                const safeName = `acc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${ext}`;
-                const filePath = path.join(uploadsDir, safeName);
-                fs.writeFileSync(filePath, file.buffer);
-                payloadData.standaloneAccessories[index].image = `/uploads/quotations/${safeName}`;
-              } catch (localErr) {
-                console.error('Failed to write local quotation image fallback:', localErr);
-              }
-            }
+    const { imageFiles, attachmentFiles } = getUploadedQuotationFiles(req.files);
+    const newlyUploadedAttachments = [];
+
+    for (const file of imageFiles) {
+      if (file.originalname && file.originalname.startsWith('idx_')) {
+        const index = parseInt(file.originalname.split('_')[1], 10);
+        if (!isNaN(index) && payloadData.standaloneAccessories && payloadData.standaloneAccessories[index]) {
+          try {
+            const cleanName = file.originalname.replace(/^idx_\d+_/, '');
+            const saved = await persistQuotationFile(file, cleanName, 'acc');
+            payloadData.standaloneAccessories[index].image = saved.fileUrl;
+          } catch (uploadErr) {
+            console.error('Failed to persist updated quotation accessory image:', uploadErr);
           }
         }
+      }
+    }
+
+    for (const file of attachmentFiles) {
+      try {
+        const saved = await persistQuotationFile(file, file.originalname, 'att');
+        newlyUploadedAttachments.push({ ...saved, uploadedBy: req.user?._id, uploadedAt: new Date() });
+      } catch (uploadErr) {
+        console.error('Failed to persist updated quotation attachment:', uploadErr);
       }
     }
 
@@ -616,6 +705,15 @@ exports.updateQuotation = async (req, res, next) => {
       });
     }
 
+    const existingAttachmentsBase = Array.isArray(payloadData.attachments)
+      ? payloadData.attachments
+      : (existing.attachments || []);
+    const mergedAttachments = deduplicateAttachments(
+      existingAttachmentsBase,
+      newlyUploadedAttachments,
+      req.user?._id
+    );
+
     // Check if we should create a new revision (sent/approved quotation or explicit request)
     const shouldForkRevision =
       createRevision || existing.status === 'Sent' || existing.status === 'Approved' || existing.status === 'Converted to Project';
@@ -633,7 +731,7 @@ exports.updateQuotation = async (req, res, next) => {
       });
       await existing.save();
 
-      // Create new Revision document
+      // Create new Revision document (preserving existing attachments & accessories)
       const newRev = new Quotation({
         quotationNumber: existing.quotationNumber,
         revision: existing.revision + 1,
@@ -651,6 +749,7 @@ exports.updateQuotation = async (req, res, next) => {
         validUntil: validUntil ? new Date(validUntil) : existing.validUntil,
         items: calculatedItems,
         standaloneAccessories: processedStandaloneAccessories,
+        attachments: mergedAttachments,
         pricing,
         paymentMilestones: calculatedMilestones,
         termsAndConditions: termsAndConditions || existing.termsAndConditions,
@@ -689,6 +788,7 @@ exports.updateQuotation = async (req, res, next) => {
     if (validUntil) existing.validUntil = new Date(validUntil);
     if (items) existing.items = calculatedItems;
     if (standaloneAccessories !== undefined) existing.standaloneAccessories = processedStandaloneAccessories;
+    existing.attachments = mergedAttachments;
     existing.pricing = pricing;
     existing.paymentMilestones = calculatedMilestones;
     if (termsAndConditions) existing.termsAndConditions = termsAndConditions;

@@ -38,8 +38,10 @@ const startServer = async () => {
   }
 
 
-  // Create HTTP server
+  // Create HTTP server & raise timeout for large (up to 100MB) streaming file uploads
   const server = http.createServer(app);
+  server.requestTimeout = 10 * 60 * 1000;
+  server.headersTimeout = 120 * 1000;
 
   // Initialize Socket.IO with polling-first fallback to WebSocket (Render proxy compatible)
   const io = new Server(server, {

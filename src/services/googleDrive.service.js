@@ -2,18 +2,53 @@ const { google } = require('googleapis');
 const { Readable } = require('stream');
 
 let driveClient = null;
+let activeAuthMode = 'none';
 let initializedFolders = {};
 
 const fs = require('fs');
 const path = require('path');
 
+const resetDriveClient = () => {
+  driveClient = null;
+  activeAuthMode = 'none';
+};
+
 /**
- * Initialize Google Drive API Client using Service Account Credentials
+ * Initialize Google Drive API Client.
+ * Priority 1: OAuth2 User Refresh Token (uses real Google account 15GB+ Drive storage quota)
+ * Priority 2: Service Account KeyFile / Env (for reading shared files or Google Workspace Shared Drives)
  */
 const getDriveClient = () => {
   if (driveClient) return driveClient;
 
-  // 1. Check for service-account.json file in backend root or config folder
+  // 1. OAuth2 User Credentials (Recommended — avoids Service Account 0-byte quota restriction)
+  const oauthClientId = (process.env.GOOGLE_OAUTH_CLIENT_ID || '').trim();
+  const oauthClientSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || '').trim();
+  const oauthRefreshToken = (process.env.GOOGLE_OAUTH_REFRESH_TOKEN || '').trim();
+  const oauthRedirectUri = (
+    process.env.GOOGLE_OAUTH_REDIRECT_URI || 'http://localhost:53682/oauth2callback'
+  ).trim();
+
+  if (oauthClientId && oauthClientSecret && oauthRefreshToken) {
+    try {
+      const oauth2Client = new google.auth.OAuth2(
+        oauthClientId,
+        oauthClientSecret,
+        oauthRedirectUri
+      );
+      oauth2Client.setCredentials({
+        refresh_token: oauthRefreshToken,
+      });
+      driveClient = google.drive({ version: 'v3', auth: oauth2Client });
+      activeAuthMode = 'oauth2';
+      console.log('[GoogleDriveService] Authenticated using OAuth2 user refresh token.');
+      return driveClient;
+    } catch (oauthErr) {
+      console.error('[GoogleDriveService] Error initializing OAuth2 Drive client:', oauthErr.message);
+    }
+  }
+
+  // 2. Service Account JSON keyFile in backend root or config folder
   const possibleJsonPaths = [
     path.join(__dirname, '../../service-account.json'),
     path.join(__dirname, '../../google-service-account.json'),
@@ -34,6 +69,7 @@ const getDriveClient = () => {
           scopes: ['https://www.googleapis.com/auth/drive'],
         });
         driveClient = google.drive({ version: 'v3', auth });
+        activeAuthMode = 'service_account';
         console.log(`[GoogleDriveService] Authenticated using keyFile: ${path.basename(jsonPath)}`);
         return driveClient;
       } catch (err) {
@@ -42,12 +78,14 @@ const getDriveClient = () => {
     }
   }
 
-  // 2. Fallback to Environment Variables (GOOGLE_CLIENT_EMAIL, GOOGLE_PRIVATE_KEY)
+  // 3. Fallback to Service Account Environment Variables (GOOGLE_CLIENT_EMAIL, GOOGLE_PRIVATE_KEY)
   const clientEmail = process.env.GOOGLE_CLIENT_EMAIL;
   let privateKey = process.env.GOOGLE_PRIVATE_KEY;
 
   if (!clientEmail || !privateKey) {
-    console.warn('[GoogleDriveService] Warning: GOOGLE_CLIENT_EMAIL or GOOGLE_PRIVATE_KEY missing in environment.');
+    console.warn(
+      '[GoogleDriveService] Warning: Neither OAuth2 (GOOGLE_OAUTH_*) nor Service Account credentials configured.'
+    );
     return null;
   }
 
@@ -65,6 +103,7 @@ const getDriveClient = () => {
     );
 
     driveClient = google.drive({ version: 'v3', auth });
+    activeAuthMode = 'service_account';
     return driveClient;
   } catch (error) {
     console.error('[GoogleDriveService] Failed to initialize Google Drive JWT Client:', error.message);
@@ -87,12 +126,22 @@ const createDriveFolderIfNeeded = async (folderName, parentFolderId = null) => {
 
     const res = await drive.files.list({
       q: query,
-      fields: 'files(id, name)',
+      fields: 'files(id, name, owners(emailAddress,me))',
       spaces: 'drive',
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
     });
 
     if (res.data.files && res.data.files.length > 0) {
-      return res.data.files[0].id;
+      // In OAuth2 mode, prefer folder owned directly by the authenticated user (me === true).
+      // In Service Account mode, prefer folder shared from a real Google user (me === false).
+      const preferred = res.data.files.find((f) =>
+        Array.isArray(f.owners) &&
+        f.owners.some((o) =>
+          activeAuthMode === 'oauth2' ? o && o.me === true : o && o.me === false
+        )
+      );
+      return (preferred || res.data.files[0]).id;
     }
 
     // Folder does not exist; create it
@@ -107,6 +156,7 @@ const createDriveFolderIfNeeded = async (folderName, parentFolderId = null) => {
     const folder = await drive.files.create({
       requestBody: fileMetadata,
       fields: 'id, name',
+      supportsAllDrives: true,
     });
 
     return folder.data.id;
@@ -188,9 +238,9 @@ const getFolderId = (folderType) => {
 };
 
 /**
- * Upload file buffer or stream to Google Drive
+ * Upload file stream (from disk path) or buffer to Google Drive
  */
-const uploadFileToDrive = async ({ buffer, fileName, mimeType, folderType, folderId }) => {
+const uploadFileToDrive = async ({ filePath, buffer, fileSize, fileName, mimeType, folderType, folderId }) => {
   const drive = getDriveClient();
   if (!drive) {
     throw new Error('Google Drive service is not configured or authenticated.');
@@ -208,15 +258,19 @@ const uploadFileToDrive = async ({ buffer, fileName, mimeType, folderType, folde
     fileMetadata.parents = [targetFolderId];
   }
 
+  const bodyStream = filePath ? fs.createReadStream(filePath) : Readable.from(buffer);
+  const resolvedSize = fileSize || (filePath && fs.existsSync(filePath) ? fs.statSync(filePath).size : buffer ? buffer.length : 0);
+
   const media = {
     mimeType: mimeType || 'application/octet-stream',
-    body: Readable.from(buffer),
+    body: bodyStream,
   };
 
   const response = await drive.files.create({
     requestBody: fileMetadata,
     media: media,
     fields: 'id, name, webViewLink, webContentLink, mimeType, size',
+    supportsAllDrives: true,
   });
 
   const data = response.data;
@@ -225,9 +279,68 @@ const uploadFileToDrive = async ({ buffer, fileName, mimeType, folderType, folde
     driveUrl: data.webViewLink || data.webContentLink || `https://drive.google.com/file/d/${data.id}/view`,
     fileName: data.name,
     mimeType: data.mimeType || mimeType,
-    fileSize: data.size ? Number(data.size) : buffer.length,
+    fileSize: data.size ? Number(data.size) : resolvedSize,
     folderType: folderType || 'General',
   };
+};
+
+/**
+ * Inspect actual Google Drive + local server storage capacity & quota
+ */
+const getStorageCapacityInfo = async () => {
+  const uploadsDir = path.join(__dirname, '../../uploads');
+  let localDisk = { path: uploadsDir, freeBytes: null, totalBytes: null, usedBytes: null };
+  try {
+    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+    if (typeof fs.statfsSync === 'function') {
+      const stat = fs.statfsSync(uploadsDir);
+      const totalBytes = Number(stat.blocks) * Number(stat.bsize);
+      const freeBytes = Number(stat.bavail) * Number(stat.bsize);
+      localDisk = {
+        path: uploadsDir,
+        totalBytes,
+        freeBytes,
+        usedBytes: Math.max(0, totalBytes - freeBytes),
+      };
+    }
+  } catch (err) {
+    localDisk.error = err.message;
+  }
+
+  let googleDrive = { configured: false };
+  const drive = getDriveClient();
+  if (drive) {
+    try {
+      const [aboutRes, drivesRes] = await Promise.all([
+        drive.about.get({ fields: 'user(displayName,emailAddress),storageQuota' }),
+        drive.drives.list().catch(() => ({ data: { drives: [] } })),
+      ]);
+      const quota = aboutRes.data?.storageQuota || {};
+      const limitBytes = quota.limit !== undefined ? Number(quota.limit) : null;
+      const usageBytes = Number(quota.usage || 0);
+      googleDrive = {
+        configured: true,
+        authMode: activeAuthMode,
+        accountEmail: aboutRes.data?.user?.emailAddress || '',
+        serviceAccountEmail: activeAuthMode === 'service_account' ? (aboutRes.data?.user?.emailAddress || '') : '',
+        quotaLimitBytes: limitBytes,
+        quotaUsageBytes: usageBytes,
+        quotaFreeBytes: limitBytes && limitBytes > 0 ? Math.max(0, limitBytes - usageBytes) : 0,
+        hasWritableQuota:
+          activeAuthMode === 'oauth2'
+            ? limitBytes === null || limitBytes > usageBytes
+            : (limitBytes && limitBytes > usageBytes) ||
+              (Array.isArray(drivesRes.data?.drives) && drivesRes.data.drives.length > 0),
+        sharedDrivesCount: Array.isArray(drivesRes.data?.drives) ? drivesRes.data.drives.length : 0,
+        activeRootFolderId: initializedFolders.root || process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || null,
+        quotationsFolderId: getFolderId('Quotations') || null,
+      };
+    } catch (err) {
+      googleDrive = { configured: true, error: err.message };
+    }
+  }
+
+  return { googleDrive, localDisk };
 };
 
 /**
@@ -239,7 +352,7 @@ const deleteFileFromDrive = async (driveFileId) => {
   if (!drive) return false;
 
   try {
-    await drive.files.delete({ fileId: driveFileId });
+    await drive.files.delete({ fileId: driveFileId, supportsAllDrives: true });
     return true;
   } catch (error) {
     // 404 means already deleted; log and swallow safely
@@ -262,6 +375,7 @@ const getDriveFileMetadata = async (driveFileId) => {
   const res = await drive.files.get({
     fileId: driveFileId,
     fields: 'id, name, mimeType, size, webViewLink, webContentLink',
+    supportsAllDrives: true,
   });
 
   return res.data;
@@ -286,7 +400,7 @@ const streamDriveFile = async (driveFileId, res) => {
     }
 
     const driveStream = await drive.files.get(
-      { fileId: driveFileId, alt: 'media' },
+      { fileId: driveFileId, alt: 'media', supportsAllDrives: true },
       { responseType: 'stream' }
     );
 
@@ -311,10 +425,12 @@ const streamDriveFile = async (driveFileId, res) => {
 
 module.exports = {
   getDriveClient,
+  resetDriveClient,
   createDriveFolderIfNeeded,
   initializeFolderStructure,
   uploadFileToDrive,
   deleteFileFromDrive,
   getDriveFileMetadata,
   streamDriveFile,
+  getStorageCapacityInfo,
 };

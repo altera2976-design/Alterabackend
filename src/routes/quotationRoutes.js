@@ -20,13 +20,35 @@ router.post('/config/options', checkPermission('quotation', 'edit'), quotationCo
 // Quotation summary KPIs
 router.get('/summary', checkPermission('quotation', 'view'), quotationController.getQuotationSummary);
 
-const { handleUpload } = require('../middleware/upload');
+const { handleUploadFields, uploadConfig } = require('../middleware/upload');
 
-// Quotation CRUD
+// Quotation CRUD (supports both accessory 'images' and general 'attachments' up to MAX_FILE_SIZE_MB each)
 router.get('/', checkPermission('quotation', 'view'), quotationController.getQuotations);
-router.post('/', checkPermission('quotation', 'create'), handleUpload('images', 20), quotationController.createQuotation);
+router.post(
+  '/',
+  checkPermission('quotation', 'create'),
+  handleUploadFields(
+    [
+      { name: 'images', maxCount: uploadConfig.MAX_UPLOAD_FILES },
+      { name: 'attachments', maxCount: uploadConfig.MAX_UPLOAD_FILES },
+    ],
+    uploadConfig.MAX_UPLOAD_FILES * 2
+  ),
+  quotationController.createQuotation
+);
 router.get('/:id', checkPermission('quotation', 'view'), quotationController.getQuotationById);
-router.put('/:id', checkPermission('quotation', 'edit'), handleUpload('images', 20), quotationController.updateQuotation);
+router.put(
+  '/:id',
+  checkPermission('quotation', 'edit'),
+  handleUploadFields(
+    [
+      { name: 'images', maxCount: uploadConfig.MAX_UPLOAD_FILES },
+      { name: 'attachments', maxCount: uploadConfig.MAX_UPLOAD_FILES },
+    ],
+    uploadConfig.MAX_UPLOAD_FILES * 2
+  ),
+  quotationController.updateQuotation
+);
 router.delete('/:id', checkPermission('quotation', 'delete'), quotationController.deleteQuotation);
 
 // Quotation specific actions & transactions

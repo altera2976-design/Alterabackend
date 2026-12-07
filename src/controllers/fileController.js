@@ -1,4 +1,36 @@
+const fs = require('fs');
+const path = require('path');
 const googleDriveService = require('../services/googleDrive.service');
+const {
+  MAX_FILE_SIZE_MB,
+  MAX_FILE_SIZE_BYTES,
+  MAX_UPLOAD_FILES,
+  MAX_TOTAL_UPLOAD_MB,
+  MAX_TOTAL_UPLOAD_BYTES,
+} = require('../config/uploadConfig');
+
+/**
+ * GET /api/files/storage-info
+ * Returns active upload limits & real storage capacity across providers
+ */
+exports.getStorageInfo = async (req, res, next) => {
+  try {
+    const capacity = await googleDriveService.getStorageCapacityInfo();
+    res.status(200).json({
+      success: true,
+      limits: {
+        maxFileSizeMB: MAX_FILE_SIZE_MB,
+        maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
+        maxUploadFiles: MAX_UPLOAD_FILES,
+        maxTotalUploadMB: MAX_TOTAL_UPLOAD_MB,
+        maxTotalUploadBytes: MAX_TOTAL_UPLOAD_BYTES,
+      },
+      storage: capacity,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 /**
  * Proxy stream Google Drive file safely to authorized users
@@ -18,7 +50,7 @@ exports.getDriveFile = async (req, res, next) => {
 };
 
 /**
- * Upload single or multiple files directly to Google Drive
+ * Upload single or multiple files (streaming to Google Drive with local fallback)
  * POST /api/files/upload
  */
 exports.uploadFiles = async (req, res, next) => {
@@ -26,24 +58,28 @@ exports.uploadFiles = async (req, res, next) => {
     const folderType = req.body.folderType || req.query.folderType || 'Tasks';
     const filesToUpload = [];
 
-    // 1. Files uploaded via Multer (multipart/form-data)
+    // 1. Files uploaded via Multer (multipart/form-data, streamed to disk or buffer)
     if (req.files && Array.isArray(req.files) && req.files.length > 0) {
       for (const file of req.files) {
         filesToUpload.push({
+          filePath: file.path,
           buffer: file.buffer,
+          fileSize: file.size,
           fileName: file.originalname,
           mimeType: file.mimetype,
         });
       }
     } else if (req.file) {
       filesToUpload.push({
+        filePath: req.file.path,
         buffer: req.file.buffer,
+        fileSize: req.file.size,
         fileName: req.file.originalname,
         mimeType: req.file.mimetype,
       });
     }
 
-    // 2. Base64 payload support (if client sends JSON base64)
+    // 2. Base64 payload support (legacy compatibility)
     if (req.body.attachments && Array.isArray(req.body.attachments)) {
       for (const att of req.body.attachments) {
         if (att.base64Data || att.base64 || att.buffer) {
@@ -57,6 +93,7 @@ exports.uploadFiles = async (req, res, next) => {
           }
           filesToUpload.push({
             buffer,
+            fileSize: buffer.length,
             fileName: att.fileName || att.name || `file_${Date.now()}`,
             mimeType: att.mimeType || att.fileType || 'application/octet-stream',
           });
@@ -70,25 +107,61 @@ exports.uploadFiles = async (req, res, next) => {
 
     const uploadedResults = [];
     for (const item of filesToUpload) {
-      const driveMeta = await googleDriveService.uploadFileToDrive({
-        buffer: item.buffer,
-        fileName: item.fileName,
-        mimeType: item.mimeType,
-        folderType,
-      });
+      try {
+        const driveMeta = await googleDriveService.uploadFileToDrive({
+          filePath: item.filePath,
+          buffer: item.buffer,
+          fileSize: item.fileSize,
+          fileName: item.fileName,
+          mimeType: item.mimeType,
+          folderType,
+        });
 
-      uploadedResults.push({
-        fileName: driveMeta.fileName,
-        originalName: item.fileName,
-        driveFileId: driveMeta.driveFileId,
-        driveUrl: driveMeta.driveUrl,
-        mimeType: driveMeta.mimeType,
-        fileSize: driveMeta.fileSize,
-        folderType,
-        uploadedBy: req.user._id,
-        uploadedByName: req.user.name,
-        uploadedAt: new Date(),
-      });
+        uploadedResults.push({
+          fileName: driveMeta.fileName,
+          originalName: item.fileName,
+          driveFileId: driveMeta.driveFileId,
+          driveUrl: driveMeta.driveUrl,
+          fileUrl: `/api/files/drive/${driveMeta.driveFileId}`,
+          mimeType: driveMeta.mimeType,
+          fileSize: driveMeta.fileSize,
+          folderType,
+          storageProvider: 'google_drive',
+          uploadedBy: req.user._id,
+          uploadedByName: req.user.name,
+          uploadedAt: new Date(),
+        });
+      } catch (driveErr) {
+        console.warn(`[FileController] Drive upload fallback to local disk (${driveErr.message})`);
+        const subFolder = folderType === 'Quotations' ? 'quotations' : folderType === 'Tasks' ? 'tasks' : 'general';
+        const uploadsDir = path.join(__dirname, `../../uploads/${subFolder}`);
+        if (!fs.existsSync(uploadsDir)) {
+          fs.mkdirSync(uploadsDir, { recursive: true });
+        }
+        const ext = path.extname(item.fileName || '') || '';
+        const safeName = `${subFolder}_${Date.now()}_${Math.random().toString(36).substring(2, 8)}${ext}`;
+        const destPath = path.join(uploadsDir, safeName);
+        if (item.filePath && fs.existsSync(item.filePath)) {
+          fs.copyFileSync(item.filePath, destPath);
+        } else if (item.buffer) {
+          fs.writeFileSync(destPath, item.buffer);
+        }
+        const finalSize = fs.existsSync(destPath) ? fs.statSync(destPath).size : (item.fileSize || 0);
+        uploadedResults.push({
+          fileName: safeName,
+          originalName: item.fileName,
+          driveFileId: '',
+          driveUrl: '',
+          fileUrl: `/uploads/${subFolder}/${safeName}`,
+          mimeType: item.mimeType,
+          fileSize: finalSize,
+          folderType,
+          storageProvider: 'local_disk',
+          uploadedBy: req.user._id,
+          uploadedByName: req.user.name,
+          uploadedAt: new Date(),
+        });
+      }
     }
 
     res.status(201).json({

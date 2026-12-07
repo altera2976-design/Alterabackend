@@ -4,6 +4,7 @@ const helmet = require("helmet");
 const path = require("path");
 const { errorHandler } = require("./src/middleware/errorHandler");
 const { generalLimiter } = require("./src/middleware/rateLimiter");
+const { MAX_FILE_SIZE_MB } = require("./src/config/uploadConfig");
 
 const app = express();
 
@@ -62,14 +63,21 @@ app.use("/hardware-accessories", express.static(path.join(__dirname, "public/har
 app.use(express.static(path.join(__dirname, "public")));
 
 // ── Body parsers ─────────────────────────────────────────────────────────────
-// Allow 25mb for image and document upload endpoints, default 100kb for standard JSON API requests
+// Allow up to MAX_FILE_SIZE_MB for upload/quotation/attachment endpoints, 10mb default for standard JSON API requests
 app.use((req, res, next) => {
-  if (req.path.includes("profile-image") || req.path.includes("upload") || req.path.includes("attendance") || req.path.includes("tasks") || req.path.includes("files")) {
-    return express.json({ limit: "25mb" })(req, res, next);
+  if (
+    req.path.includes("profile-image") ||
+    req.path.includes("upload") ||
+    req.path.includes("attendance") ||
+    req.path.includes("tasks") ||
+    req.path.includes("files") ||
+    req.path.includes("quotation")
+  ) {
+    return express.json({ limit: `${MAX_FILE_SIZE_MB}mb` })(req, res, next);
   }
-  return express.json({ limit: "100kb" })(req, res, next);
+  return express.json({ limit: "10mb" })(req, res, next);
 });
-app.use(express.urlencoded({ extended: true, limit: "25mb" }));
+app.use(express.urlencoded({ extended: true, limit: `${MAX_FILE_SIZE_MB}mb` }));
 
 
 // ── Global rate limiting (backstop — specific limits applied per-route) ───────

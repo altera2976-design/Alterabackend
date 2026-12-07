@@ -1,3 +1,5 @@
+const { MAX_FILE_SIZE_MB, MAX_UPLOAD_FILES } = require("../config/uploadConfig");
+
 /**
  * Centralized error handler middleware
  * Must be the last middleware registered in app.js
@@ -13,8 +15,8 @@ const errorHandler = (err, req, res, next) => {
   if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413 || err.code === 'LIMIT_FILE_SIZE' || err.code === 'LIMIT_FILE_COUNT') {
     statusCode = 413;
     message = err.code === 'LIMIT_FILE_COUNT'
-      ? "Maximum 10 files allowed per task upload."
-      : "Payload too large. Maximum file upload size is 50MB per file.";
+      ? `Maximum ${MAX_UPLOAD_FILES} files allowed per upload.`
+      : `Payload too large. Maximum file upload size is ${MAX_FILE_SIZE_MB}MB per file.`;
   }
 
   // Mongoose CastError (invalid ObjectId)

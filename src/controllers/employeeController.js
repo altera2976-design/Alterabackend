@@ -654,11 +654,13 @@ exports.uploadEmployeeDocument = async (req, res, next) => {
     const documentType = req.body.documentType || "General Document";
     const uploadedDocs = [];
 
-    // Process uploaded files (Multer memory files or base64)
+    // Process uploaded files (Multer disk stream, memory buffer, or base64)
     if (req.files && req.files.length > 0) {
       for (const file of req.files) {
         const driveRes = await googleDriveService.uploadFileToDrive({
+          filePath: file.path,
           buffer: file.buffer,
+          fileSize: file.size,
           fileName: file.originalname,
           mimeType: file.mimetype,
           folderType: "Employee Documents",
