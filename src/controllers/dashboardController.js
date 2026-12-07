@@ -13,6 +13,7 @@ const Expense = require('../models/Expense');
 const LeaveRequest = require('../models/LeaveRequest');
 const BikeTracking = require('../models/BikeTracking');
 const OfferLetter = require('../models/OfferLetter');
+const { getISTDateString } = require('../utils/dateUtils');
 
 // High-speed in-memory cache to prevent 19 concurrent aggregations on rapid hits
 let adminDashboardCache = null;
@@ -23,7 +24,7 @@ exports.getDashboardStats = async (req, res, next) => {
   try {
     const user = req.user;
     const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN' || (user.role && user.role.toUpperCase().includes('ADMIN'));
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getISTDateString();
     const now = new Date();
 
     // ==========================================
@@ -58,8 +59,8 @@ exports.getDashboardStats = async (req, res, next) => {
         bikeDistStats,
         recentAudit,
       ] = await Promise.all([
-        User.countDocuments({ role: { $ne: 'SUPER_ADMIN' } }),
-        User.countDocuments({ role: { $ne: 'SUPER_ADMIN' }, status: 'ACTIVE' }),
+        User.countDocuments({ role: { $ne: 'SUPER_ADMIN' }, isDeleted: { $ne: true }, status: 'ACTIVE' }),
+        User.countDocuments({ role: { $ne: 'SUPER_ADMIN' }, isDeleted: { $ne: true }, status: 'ACTIVE' }),
 
         // 1. Project status breakdown in 1 query
         Project.aggregate([
@@ -192,23 +193,25 @@ exports.getDashboardStats = async (req, res, next) => {
         }
       });
 
-      // Process Attendance Stats
+      // Process Attendance Stats accurately (no HALF_DAY / ABSENT / NOT MARKED conflation)
       let todayPresent = 0;
       let todayLate = 0;
+      let todayHalfDay = 0;
       let todayLeave = 0;
-      let todayAbsent = 0;
+      let todayExplicitAbsent = 0;
 
       (todayAttendanceStats || []).forEach((a) => {
         if (a._id === 'PRESENT') todayPresent = a.count;
         else if (a._id === 'LATE') todayLate = a.count;
+        else if (a._id === 'HALF_DAY') todayHalfDay = a.count;
         else if (a._id === 'LEAVE') todayLeave = a.count;
-        else if (a._id === 'ABSENT') todayAbsent = a.count;
+        else if (a._id === 'ABSENT') todayExplicitAbsent = a.count;
       });
 
-      if (todayAbsent === 0 && totalEmployees > 0) {
-        todayAbsent = Math.max(0, totalEmployees - (todayPresent + todayLate + todayLeave));
-      }
-      const todayAttendanceCount = todayPresent + todayLate;
+      const markedTotal = todayPresent + todayLate + todayHalfDay + todayLeave + todayExplicitAbsent;
+      const todayNotMarked = Math.max(0, totalEmployees - markedTotal);
+      const todayAbsent = todayExplicitAbsent + todayNotMarked;
+      const todayAttendanceCount = todayPresent + todayLate + todayHalfDay;
 
       // Process Lead Stats
       let totalLeads = 0;
@@ -326,9 +329,14 @@ exports.getDashboardStats = async (req, res, next) => {
           totalExpenses,
           projectProfit,
           employees: totalEmployees,
+          activeEmployees,
           todayAttendance: todayAttendanceCount,
           todayPresent,
           todayLate,
+          todayHalfDay,
+          todayLeave,
+          todayExplicitAbsent,
+          todayNotMarked,
           todayAbsent,
           attendancePercentage: totalEmployees > 0 ? Number(((todayAttendanceCount / totalEmployees) * 100).toFixed(1)) : 0,
           totalPayrollAmount,

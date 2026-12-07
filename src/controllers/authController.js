@@ -301,16 +301,21 @@ exports.login = async (req, res, next) => {
         .json({ success: false, message: "Invalid email or password." });
     }
 
-    // 5. Check if account is active
+    // 5. Check if account is active & not deleted
     if (
+      user.isDeleted === true ||
+      user.status === "DELETED" ||
       user.status === "INACTIVE" ||
       user.status === "SUSPENDED" ||
-      user.accessStatus === "SUSPENDED"
+      user.accessStatus === "SUSPENDED" ||
+      user.accessStatus === "REJECTED"
     ) {
       return res.status(403).json({
         success: false,
         message:
-          "Your account has not been authorized by Super Admin. Please contact Super Admin.",
+          user.isDeleted || user.status === "DELETED"
+            ? "This employee account has been deleted. Please contact the Super Admin."
+            : "Your account has not been authorized by Super Admin. Please contact Super Admin.",
       });
     }
 
@@ -856,6 +861,23 @@ exports.googleLogin = async (req, res, next) => {
     });
 
     if (user) {
+      if (
+        user.isDeleted === true ||
+        user.status === "DELETED" ||
+        user.status === "INACTIVE" ||
+        user.status === "SUSPENDED" ||
+        user.accessStatus === "SUSPENDED" ||
+        user.accessStatus === "REJECTED"
+      ) {
+        return res.status(403).json({
+          success: false,
+          message:
+            user.isDeleted || user.status === "DELETED"
+              ? "This employee account has been deleted. Login is blocked."
+              : "Your account has been deactivated. Please contact your administrator.",
+        });
+      }
+
       // If user exists by email but googleId not yet linked, link it now
       let modified = false;
       if (!user.googleId) {
@@ -1069,14 +1091,19 @@ exports.forgotPassword = async (req, res, next) => {
 
     // Account status check
     if (
+      user.isDeleted === true ||
+      user.status === "DELETED" ||
       user.status === "INACTIVE" ||
+      user.status === "SUSPENDED" ||
       user.accessStatus === "REJECTED" ||
       user.accessStatus === "SUSPENDED"
     ) {
       return res.status(401).json({
         success: false,
         message:
-          "Your account is inactive. Please contact your system administrator.",
+          user.isDeleted || user.status === "DELETED"
+            ? "This account has been deleted. Password reset is unavailable."
+            : "Your account is inactive. Please contact your system administrator.",
       });
     }
 
@@ -1889,14 +1916,19 @@ exports.refreshToken = async (req, res, next) => {
     }
 
     if (
+      user.isDeleted === true ||
+      user.status === "DELETED" ||
       user.status === "INACTIVE" ||
       user.status === "SUSPENDED" ||
-      user.accessStatus === "SUSPENDED"
+      user.accessStatus === "SUSPENDED" ||
+      user.accessStatus === "REJECTED"
     ) {
       return res.status(403).json({
         success: false,
         message:
-          "Your account has not been authorized by Super Admin. Please contact Super Admin.",
+          user.isDeleted || user.status === "DELETED"
+            ? "This account has been deleted. Session revoked."
+            : "Your account has not been authorized by Super Admin. Please contact Super Admin.",
       });
     }
 

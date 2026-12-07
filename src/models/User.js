@@ -105,8 +105,39 @@ const UserSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["ACTIVE", "INACTIVE"],
+      enum: ["ACTIVE", "INACTIVE", "SUSPENDED", "DELETED"],
       default: "ACTIVE",
+    },
+    isDeleted: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    deletedAt: {
+      type: Date,
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
+    deletedByName: {
+      type: String,
+      default: "",
+    },
+    deletionReason: {
+      type: String,
+      default: "",
+    },
+    restoredAt: {
+      type: Date,
+    },
+    restoredBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
+    restoredByName: {
+      type: String,
+      default: "",
     },
     accessStatus: {
       type: String,

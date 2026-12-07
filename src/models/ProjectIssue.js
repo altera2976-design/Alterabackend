@@ -75,6 +75,20 @@ const ProjectIssueSchema = new mongoose.Schema(
     resolvedAt: {
       type: Date,
     },
+    deadline: {
+      type: String,
+      default: '',
+    },
+    history: [
+      {
+        action: { type: String, required: true },
+        status: { type: String, default: '' },
+        changedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        changedByName: { type: String, default: '' },
+        note: { type: String, default: '' },
+        timestamp: { type: Date, default: Date.now },
+      },
+    ],
     comments: [
       {
         authorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

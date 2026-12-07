@@ -17,6 +17,21 @@ const emitSocket = (req, event, data) => {
 };
 
 const googleDriveService = require('../services/googleDrive.service');
+const { createAndEmitNotification } = require('../utils/notificationHelper');
+
+const checkIsAdmin = (user) => {
+  if (!user) return false;
+  const role = (user.role || '').toUpperCase();
+  const email = (user.email || '').toLowerCase();
+  const superEmail = (process.env.SUPER_ADMIN_EMAIL || 'alterakitcheninteriorr@gmail.com').toLowerCase();
+  return (
+    role === 'SUPER_ADMIN' ||
+    role === 'SUPERADMIN' ||
+    email === superEmail ||
+    user.employeeId === 'EMP001' ||
+    ((role === 'ADMIN' || role.includes('ADMIN')) && user.isAdminPanelEnabled === true)
+  );
+};
 
 // Helper: Save attachment file to Google Drive (Tasks folder)
 const saveAttachmentFile = async (att, userId, userName) => {
@@ -99,7 +114,7 @@ const saveAttachmentFile = async (att, userId, userName) => {
           fs.writeFileSync(filePath, Buffer.from(cleanBase64, 'base64'));
           fileSize = fs.statSync(filePath).size;
         }
-        fileUrl = `uploads/tasks/${safeName}`;
+        fileUrl = `/uploads/tasks/${safeName}`;
       } catch (localErr) {
         console.error('Failed to write local task attachment fallback:', localErr);
       }
@@ -129,7 +144,17 @@ const recalculateProjectProgress = async (projectId) => {
   if (!projectId) return null;
   try {
     const tasks = await Task.find({ projectId });
-    if (!tasks || tasks.length === 0) return;
+    if (!tasks || tasks.length === 0) {
+      return await Project.findByIdAndUpdate(
+        projectId,
+        {
+          tasks: 0,
+          tasksCount: { total: 0, pending: 0, inProgress: 0, completed: 0, blocked: 0 },
+          progress: 0,
+        },
+        { new: true }
+      );
+    }
 
     const total = tasks.length;
     let sumProgress = 0;
@@ -142,7 +167,7 @@ const recalculateProjectProgress = async (projectId) => {
       sumProgress += t.progress || 0;
       if (t.status === 'Completed') completed++;
       else if (t.status === 'In Progress') inProgress++;
-      else if (t.status === 'Blocked') blocked++;
+      else if (t.status === 'Blocked' || t.status === 'On Hold') blocked++;
       else pending++;
     });
 
@@ -154,9 +179,16 @@ const recalculateProjectProgress = async (projectId) => {
       progress: averageProgress,
     };
 
+    const existingProject = await Project.findById(projectId).select('status').lean();
     if (averageProgress === 100) {
       projectUpdates.status = 'Completed';
-    } else if (averageProgress > 0 && averageProgress < 100) {
+      projectUpdates.actualCompletionDate = new Date().toISOString().split('T')[0];
+    } else if (
+      averageProgress > 0 &&
+      averageProgress < 100 &&
+      existingProject &&
+      !['On Hold', 'Cancelled'].includes(existingProject.status)
+    ) {
       projectUpdates.status = 'In Progress';
     }
 
@@ -306,7 +338,7 @@ exports.createTask = async (req, res, next) => {
       project = await Project.findById(projectId);
     }
 
-    const isAdmin = req.user.role === 'ADMIN';
+    const isAdmin = checkIsAdmin(req.user);
     const isPM = project && project.projectManager?.userId?.toString() === req.user._id.toString();
 
     if (!isAdmin && project && !isPM) {
@@ -314,8 +346,8 @@ exports.createTask = async (req, res, next) => {
     }
 
     const assignee = await User.findById(assignedTo);
-    if (!assignee) {
-      return res.status(404).json({ success: false, message: 'Assigned employee not found' });
+    if (!assignee || assignee.isDeleted || assignee.status === 'DELETED') {
+      return res.status(404).json({ success: false, message: 'Active employee not found (deleted employees cannot be assigned tasks).' });
     }
 
     let taskId = '';
@@ -398,13 +430,14 @@ exports.createTask = async (req, res, next) => {
       description: `Task "${task.name}" created and assigned to ${assignee.name}`,
     });
 
-    // Notify assignee
-    await Notification.create({
+    // Notify assignee (DB + Socket.IO)
+    await createAndEmitNotification({
+      req,
       recipientId: assignee._id,
       senderId: req.user._id,
       senderName: req.user.name,
       title: 'New Task Assigned',
-      message: `You were assigned task "${task.name}" ${project ? `in project "${project.name}"` : ''}`,
+      message: `You were assigned task "${task.name}"${project ? ` in project "${project.name}"` : ''}${task.dueDate ? ` (Due: ${task.dueDate})` : ''}`,
       type: 'TASK',
       linkId: task._id.toString(),
     });
@@ -572,18 +605,21 @@ exports.updateTaskProgress = async (req, res, next) => {
 
     // Notify admins if an employee made the update
     if (!isAdmin) {
-      const admins = await User.find({ role: 'ADMIN' });
-      for (const admin of admins) {
-        await Notification.create({
-          recipientId: admin._id,
-          senderId: req.user._id,
-          senderName: req.user.name,
-          title: `Task Progress: ${task.name}`,
-          message: `${req.user.name} updated task progress to ${task.progress}% (${task.status}) on ${task.projectName}`,
-          type: 'TASK',
-          linkId: task._id.toString(),
-        });
-      }
+      const admins = await User.find({
+        role: { $in: ['ADMIN', 'SUPER_ADMIN'] },
+        isDeleted: { $ne: true },
+        status: { $ne: 'DELETED' },
+      }).select('_id');
+      await createAndEmitNotification({
+        req,
+        recipientIds: admins.map((a) => a._id),
+        senderId: req.user._id,
+        senderName: req.user.name,
+        title: `Task Progress: ${task.name}`,
+        message: `${req.user.name} updated task progress to ${task.progress}% (${task.status}) on ${task.projectName}`,
+        type: 'TASK',
+        linkId: task._id.toString(),
+      });
     }
 
     emitSocket(req, 'task:updated', task);
@@ -641,6 +677,91 @@ exports.addTaskComment = async (req, res, next) => {
 };
 
 /**
+ * PUT /api/tasks/:id
+ * Admin or Project Manager edits task details, reassignment, or deadline
+ */
+exports.updateTask = async (req, res, next) => {
+  try {
+    const task = await Task.findById(req.params.id);
+    if (!task) {
+      return res.status(404).json({ success: false, message: 'Task not found' });
+    }
+
+    const project = task.projectId ? await Project.findById(task.projectId) : null;
+    const isAdmin = checkIsAdmin(req.user);
+    const isPM = project && project.projectManager?.userId?.toString() === req.user._id.toString();
+    if (!isAdmin && !isPM) {
+      return res.status(403).json({ success: false, message: 'Only Admins or Project Managers can edit tasks.' });
+    }
+
+    const oldAssignee = String(task.assignedTo || '');
+    const oldDueDate = String(task.dueDate || '');
+
+    const { name, title, description, assignedTo, priority, startDate, dueDate, status, progress } = req.body;
+    if (name || title) task.name = name || title;
+    if (description !== undefined) task.description = description;
+    if (priority) task.priority = priority;
+    if (startDate !== undefined) task.startDate = startDate;
+    if (dueDate !== undefined) task.dueDate = dueDate;
+    if (status) task.status = status;
+    if (progress !== undefined) task.progress = Number(progress);
+
+    if (assignedTo && String(assignedTo) !== oldAssignee) {
+      const newAssignee = await User.findById(assignedTo);
+      if (!newAssignee || newAssignee.isDeleted || newAssignee.status === 'DELETED') {
+        return res.status(404).json({ success: false, message: 'Active employee not found for reassignment.' });
+      }
+      task.assignedTo = newAssignee._id;
+      task.assignedToName = newAssignee.name;
+    }
+
+    await task.save();
+    const updatedProject = await recalculateProjectProgress(task.projectId);
+
+    await AuditLog.create({
+      userId: req.user._id,
+      userName: req.user.name,
+      userRole: req.user.role,
+      action: 'TASK_EDITED',
+      projectId: task.projectId,
+      projectName: task.projectName,
+      description: `Task "${task.name}" edited by ${req.user.name}`,
+    }).catch(() => {});
+
+    if (String(task.assignedTo) !== oldAssignee) {
+      await createAndEmitNotification({
+        req,
+        recipientId: task.assignedTo,
+        senderId: req.user._id,
+        senderName: req.user.name,
+        title: 'Task Assigned to You',
+        message: `You were assigned task "${task.name}"${task.dueDate ? ` (Due: ${task.dueDate})` : ''}`,
+        type: 'TASK',
+        linkId: task._id.toString(),
+      });
+    } else if (dueDate !== undefined && String(dueDate) !== oldDueDate && task.assignedTo) {
+      await createAndEmitNotification({
+        req,
+        recipientId: task.assignedTo,
+        senderId: req.user._id,
+        senderName: req.user.name,
+        title: 'Task Deadline Updated',
+        message: `Deadline for "${task.name}" was updated to ${task.dueDate || 'Not Set'}`,
+        type: 'TASK',
+        linkId: task._id.toString(),
+      });
+    }
+
+    emitSocket(req, 'task:updated', task);
+    if (updatedProject) emitSocket(req, 'project:updated', updatedProject);
+
+    res.status(200).json({ success: true, data: task, project: updatedProject });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * DELETE /api/tasks/:id
  * Admin only
  */
@@ -652,14 +773,147 @@ exports.deleteTask = async (req, res, next) => {
     }
 
     const projectId = task.projectId;
+    if (Array.isArray(task.attachments)) {
+      for (const att of task.attachments) {
+        const dId = att.driveFileId || googleDriveService.extractDriveFileId(att.fileUrl || att.url || att.driveUrl);
+        if (dId) googleDriveService.deleteFileFromDrive(dId).catch(() => {});
+      }
+    }
+
     await Task.findByIdAndDelete(req.params.id);
 
     const updatedProject = await recalculateProjectProgress(projectId);
 
+    await AuditLog.create({
+      userId: req.user._id,
+      userName: req.user.name,
+      userRole: req.user.role,
+      action: 'TASK_DELETED',
+      projectId,
+      projectName: task.projectName,
+      description: `Task "${task.name}" deleted by ${req.user.name}`,
+    }).catch(() => {});
+
     emitSocket(req, 'task:deleted', { id: req.params.id });
-    emitSocket(req, 'project:updated', updatedProject);
+    if (updatedProject) emitSocket(req, 'project:updated', updatedProject);
 
     res.status(200).json({ success: true, data: {} });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.csv': 'text/csv',
+  '.txt': 'text/plain',
+};
+
+// @desc    Stream/download a task attachment with auth & permission validation
+// @route   GET /api/tasks/:id/attachments/:attId
+// @access  Private (Admin, Assignee, Creator, or Project Team Member)
+exports.openTaskAttachment = async (req, res, next) => {
+  try {
+    const task = await Task.findById(req.params.id).lean();
+    if (!task) {
+      return res.status(404).json({ success: false, message: 'Task not found.' });
+    }
+
+    const isAdmin = checkIsAdmin(req.user);
+    const uid = String(req.user._id);
+    let hasAccess =
+      isAdmin ||
+      (task.assignedTo && String(task.assignedTo) === uid) ||
+      (task.createdBy && String(task.createdBy) === uid);
+
+    if (!hasAccess && task.projectId) {
+      const project = await Project.findById(task.projectId)
+        .select('assignedTeam projectManager createdBy')
+        .lean();
+      if (project) {
+        hasAccess =
+          (project.createdBy && String(project.createdBy) === uid) ||
+          (project.projectManager?.userId && String(project.projectManager.userId) === uid) ||
+          (Array.isArray(project.assignedTeam) &&
+            project.assignedTeam.some((m) => m.userId && String(m.userId) === uid));
+      }
+    }
+
+    if (!hasAccess) {
+      return res.status(403).json({
+        success: false,
+        message: 'Not authorized to access attachments for this task.',
+      });
+    }
+
+    const attachments = Array.isArray(task.attachments) ? task.attachments : [];
+    const attParam = String(req.params.attId || '');
+    let att = attachments.find((a) => a._id && String(a._id) === attParam);
+    if (!att && /^\d+$/.test(attParam)) {
+      att = attachments[parseInt(attParam, 10)];
+    }
+    if (!att) {
+      return res.status(404).json({ success: false, message: 'Attachment not found on this task.' });
+    }
+
+    const rawUrl = String(att.fileUrl || att.url || '').trim();
+    let driveFileId = att.driveFileId || '';
+    if (!driveFileId && rawUrl.includes('/api/files/drive/')) {
+      driveFileId = rawUrl.split('/api/files/drive/')[1].split(/[?#]/)[0];
+    }
+
+    if (driveFileId) {
+      return await googleDriveService.streamDriveFile(driveFileId, res);
+    }
+
+    if (!rawUrl) {
+      return res.status(404).json({ success: false, message: 'Attachment URL is missing.' });
+    }
+
+    if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+      return res.redirect(rawUrl);
+    }
+
+    // Resolve local file safely inside backend/uploads
+    const uploadsRoot = path.resolve(__dirname, '../../uploads');
+    let relPath = rawUrl.replace(/^\/+/, '').replace(/^uploads\/uploads\//, 'uploads/');
+    if (relPath.startsWith('uploads/')) {
+      relPath = relPath.slice('uploads/'.length);
+    }
+    const localPath = path.resolve(uploadsRoot, relPath);
+
+    if (!localPath.startsWith(uploadsRoot + path.sep)) {
+      return res.status(403).json({ success: false, message: 'Invalid attachment path.' });
+    }
+
+    if (!fs.existsSync(localPath)) {
+      return res.status(404).json({
+        success: false,
+        message: 'Attachment file is missing from server storage.',
+      });
+    }
+
+    const fileName = att.originalName || att.fileName || att.name || path.basename(localPath);
+    const ext = path.extname(fileName || localPath).toLowerCase();
+    const contentType = att.fileType || att.mimeType || MIME_BY_EXT[ext] || 'application/octet-stream';
+    const isInline = contentType.startsWith('image/') || contentType === 'application/pdf';
+    const forceDownload = req.query.download === '1';
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader(
+      'Content-Disposition',
+      `${forceDownload || !isInline ? 'attachment' : 'inline'}; filename="${encodeURIComponent(fileName)}"`
+    );
+    fs.createReadStream(localPath).pipe(res);
   } catch (error) {
     next(error);
   }

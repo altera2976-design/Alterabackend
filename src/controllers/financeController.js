@@ -69,13 +69,30 @@ exports.createInvoice = async (req, res, next) => {
       targetModel: 'Invoice',
     }).catch(() => {});
 
-    // Notification
-    await Notification.create({
-      title: 'Invoice Generated',
-      message: `Invoice ${invoice.invoiceNumber} created for ${invoice.clientName} (₹${invoice.totalAmount})`,
-      type: 'PAYMENT',
-      priority: 'MEDIUM',
-    }).catch(() => {});
+    // Notification to active admins
+    try {
+      const User = require('../models/User');
+      const { createAndEmitNotification } = require('../utils/notificationHelper');
+      const admins = await User.find({
+        role: { $in: ['ADMIN', 'SUPER_ADMIN'] },
+        isDeleted: { $ne: true },
+        status: 'ACTIVE',
+      }).select('_id').lean();
+      if (admins.length > 0) {
+        await createAndEmitNotification({
+          req,
+          recipientIds: admins.map((a) => a._id),
+          senderId: req.user?._id,
+          senderName: req.user?.name || 'System',
+          title: 'Invoice Generated',
+          message: `Invoice ${invoice.invoiceNumber} created for ${invoice.clientName} (₹${invoice.totalAmount})`,
+          type: 'SYSTEM',
+          linkId: String(invoice._id),
+        });
+      }
+    } catch {
+      // Non-blocking
+    }
 
     res.status(201).json({ success: true, data: invoice });
   } catch (error) {

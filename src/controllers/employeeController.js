@@ -14,35 +14,54 @@ const ALLOWED_ROLES = [
   "EMPLOYEE",
 ];
 
-const findEmployeeById = async (id, selectPassword = false) => {
+const findEmployeeById = async (id, selectPassword = false, includeDeleted = false) => {
   if (!id) return null;
+  const activeClause = includeDeleted ? {} : { isDeleted: { $ne: true }, status: { $ne: "DELETED" } };
   let query = null;
   if (mongoose.Types.ObjectId.isValid(id)) {
-    query = User.findById(id);
+    query = User.findOne({ _id: id, ...activeClause });
     if (selectPassword) query = query.select("+password");
     const emp = await query;
     if (emp) return emp;
   }
-  query = User.findOne({ $or: [{ employeeId: id }, { email: id }] });
+  query = User.findOne({ $or: [{ employeeId: id }, { email: id }], ...activeClause });
   if (selectPassword) query = query.select("+password");
   return await query;
 };
 
+const isRequesterAdmin = (user) => {
+  if (!user) return false;
+  const role = (user.role || "").toUpperCase();
+  const email = (user.email || "").toLowerCase();
+  const superEmail = (process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com").toLowerCase();
+  return (
+    role === "SUPER_ADMIN" ||
+    role === "SUPERADMIN" ||
+    email === superEmail ||
+    user.employeeId === "EMP001" ||
+    ((role === "ADMIN" || role.includes("ADMIN")) && user.isAdminPanelEnabled === true)
+  );
+};
+
 /**
  * GET /api/employees
- * Admin only — get all employees with optional role, search + status filter
+ * Admin: full active employee list
+ * Employee: active directory without sensitive salary/auth fields
  */
 exports.getAllEmployees = async (req, res, next) => {
   try {
     const { search, status, role } = req.query;
 
-    const filter = {};
+    const filter = {
+      isDeleted: { $ne: true },
+      status: { $ne: "DELETED" },
+    };
 
     if (role && role.toUpperCase() !== "ALL") {
       filter.role = role.toUpperCase();
     }
 
-    if (status && ["ACTIVE", "INACTIVE"].includes(status.toUpperCase())) {
+    if (status && ["ACTIVE", "INACTIVE", "SUSPENDED"].includes(status.toUpperCase())) {
       filter.status = status.toUpperCase();
     }
 
@@ -57,7 +76,12 @@ exports.getAllEmployees = async (req, res, next) => {
       ];
     }
 
-    const employees = await User.find(filter).sort({ createdAt: -1 });
+    const isAdmin = isRequesterAdmin(req.user);
+    let query = User.find(filter).sort({ createdAt: -1 });
+    if (!isAdmin) {
+      query = query.select("name email employeeId role department designation avatar status");
+    }
+    const employees = await query;
 
     res.status(200).json({
       success: true,
@@ -461,7 +485,7 @@ exports.togglePanelAccess = async (req, res, next) => {
 
 /**
  * DELETE /api/employees/:id
- * Super Admin only — delete/remove user account permanently
+ * Super Admin / Admin — SAFE SOFT DELETION (preserves Payroll, Attendance, Project, CRM & Audit history)
  */
 exports.deleteEmployee = async (req, res, next) => {
   try {
@@ -474,6 +498,7 @@ exports.deleteEmployee = async (req, res, next) => {
 
     if (
       user.role === "SUPER_ADMIN" ||
+      user.employeeId === "EMP001" ||
       user.email ===
         (
           process.env.SUPER_ADMIN_EMAIL || "alterakitcheninteriorr@gmail.com"
@@ -485,17 +510,182 @@ exports.deleteEmployee = async (req, res, next) => {
       });
     }
 
-    await User.findByIdAndDelete(req.params.id);
+    if (user._id.toString() === req.user._id.toString()) {
+      return res.status(400).json({
+        success: false,
+        message: "You cannot delete your own active account.",
+      });
+    }
+
+    if (user.isDeleted || user.status === "DELETED") {
+      return res.status(400).json({
+        success: false,
+        message: `User '${user.name}' is already deleted.`,
+      });
+    }
+
+    const reason = String(req.body?.reason || req.query?.reason || "").trim().slice(0, 500);
+    const now = new Date();
+
+    user.isDeleted = true;
+    user.status = "DELETED";
+    user.accessStatus = "SUSPENDED";
+    user.deletedAt = now;
+    user.deletedBy = req.user._id;
+    user.deletedByName = req.user.name || "Super Admin";
+    user.deletionReason = reason;
+    user.isAdminPanelEnabled = false;
+    user.refreshTokens = [];
+    user.passwordChangedAt = now;
+    user.employeeAppPermissions = {
+      dashboard: false,
+      crm: false,
+      employees: false,
+      attendance: false,
+      projects: false,
+      tasks: false,
+      reports: false,
+      bikeTracking: false,
+      settings: false,
+      salary: false,
+      quotation: false,
+    };
+
+    await user.save();
+
+    try {
+      const AuditLog = require("../models/AuditLog");
+      await AuditLog.create({
+        userId: req.user._id,
+        userName: req.user.name || "Super Admin",
+        userRole: req.user.role || "SUPER_ADMIN",
+        action: "EMPLOYEE_SOFT_DELETED",
+        targetEmployeeId: user._id,
+        targetEmployeeCode: user.employeeId || "",
+        targetEmployeeName: user.name,
+        deletedBy: req.user._id,
+        deletedByName: req.user.name || "Super Admin",
+        deletedAt: now,
+        deletionReason: reason,
+        description: `Soft-deleted employee ${user.name} (${user.employeeId || "N/A"})${reason ? ` — Reason: ${reason}` : ""}`,
+      });
+    } catch (auditErr) {
+      console.warn("AuditLog error in deleteEmployee:", auditErr.message);
+    }
 
     const io = req.app.get("io");
     if (io) {
-      io.emit("employee_updated", { type: "DELETED", userId: req.params.id });
+      io.emit("employee_updated", { type: "DELETED", userId: user._id.toString() });
       io.emit("dashboard_updated", { type: "EMPLOYEE_DELETED" });
+      io.emit("force_logout", { userId: user._id.toString(), reason: "ACCOUNT_DELETED" });
     }
 
     res.status(200).json({
       success: true,
-      message: `User '${user.name}' has been deleted successfully.`,
+      message: `Employee '${user.name}' safely moved to Deleted Employees. Historical payroll, attendance & project records are preserved.`,
+      employee: user,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * GET /api/employees/deleted
+ * Super Admin / Admin — list soft-deleted employees with historical context
+ */
+exports.getDeletedEmployees = async (req, res, next) => {
+  try {
+    const employees = await User.find({
+      $or: [{ isDeleted: true }, { status: "DELETED" }],
+    }).sort({ deletedAt: -1, updatedAt: -1 });
+
+    res.status(200).json({
+      success: true,
+      count: employees.length,
+      employees,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * POST /api/employees/:id/restore
+ * Super Admin / Admin — restore a soft-deleted employee following role & permission rules
+ */
+exports.restoreEmployee = async (req, res, next) => {
+  try {
+    const user = await User.findById(req.params.id);
+    if (!user) {
+      return res.status(404).json({ success: false, message: "Employee not found." });
+    }
+
+    if (!user.isDeleted && user.status !== "DELETED") {
+      return res.status(400).json({ success: false, message: "Employee is already active." });
+    }
+
+    const now = new Date();
+    const roleUpper = (user.role || "EMPLOYEE").toUpperCase();
+    const isAdminRole = roleUpper === "ADMIN" || roleUpper === "SUPER_ADMIN";
+
+    user.isDeleted = false;
+    user.status = "ACTIVE";
+    user.accessStatus = "APPROVED";
+    user.restoredAt = now;
+    user.restoredBy = req.user._id;
+    user.restoredByName = req.user.name || "Super Admin";
+    user.isAdminPanelEnabled = isAdminRole ? Boolean(req.body?.isAdminPanelEnabled ?? true) : false;
+
+    if (req.body?.employeeAppPermissions && typeof req.body.employeeAppPermissions === "object") {
+      user.employeeAppPermissions = {
+        ...user.employeeAppPermissions,
+        ...req.body.employeeAppPermissions,
+      };
+    } else {
+      user.employeeAppPermissions = {
+        dashboard: true,
+        crm: roleUpper === "SALES" || roleUpper === "MANAGER",
+        employees: false,
+        attendance: true,
+        projects: true,
+        tasks: true,
+        reports: false,
+        bikeTracking: false,
+        settings: true,
+        salary: true,
+        quotation: roleUpper === "SALES" || roleUpper === "DESIGNER" || roleUpper === "MANAGER",
+      };
+    }
+
+    await user.save();
+
+    try {
+      const AuditLog = require("../models/AuditLog");
+      await AuditLog.create({
+        userId: req.user._id,
+        userName: req.user.name || "Super Admin",
+        userRole: req.user.role || "SUPER_ADMIN",
+        action: "EMPLOYEE_RESTORED",
+        targetEmployeeId: user._id,
+        targetEmployeeCode: user.employeeId || "",
+        targetEmployeeName: user.name,
+        description: `Restored employee ${user.name} (${user.employeeId || "N/A"})`,
+      });
+    } catch (auditErr) {
+      console.warn("AuditLog error in restoreEmployee:", auditErr.message);
+    }
+
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("employee_updated", { type: "RESTORED", userId: user._id.toString() });
+      io.emit("dashboard_updated", { type: "EMPLOYEE_RESTORED" });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Employee '${user.name}' restored successfully.`,
+      employee: user,
     });
   } catch (error) {
     next(error);

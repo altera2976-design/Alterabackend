@@ -273,7 +273,11 @@ const ProjectSchema = new mongoose.Schema(
     },
     image: {
       type: String,
-      default: 'https://images.unsplash.com/photo-1595515106969-1ce29566ff1c?w=400&q=80',
+      default: '',
+    },
+    imageDriveFileId: {
+      type: String,
+      default: '',
     },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,

@@ -47,9 +47,10 @@ exports.calculatePayroll = async (req, res, next) => {
       (req.user?.email || '').toLowerCase() ===
         (process.env.SUPER_ADMIN_EMAIL || 'alterakitcheninteriorr@gmail.com').toLowerCase();
 
-    // Query active & approved employees with configured salary
+    // Query active & approved employees with configured salary (exclude SUPER_ADMIN & deleted/suspended)
     const query = {
-      role: 'EMPLOYEE',
+      role: { $ne: 'SUPER_ADMIN' },
+      isDeleted: { $ne: true },
       status: 'ACTIVE',
       $or: [
         { accessStatus: { $in: ['APPROVED', 'ACTIVE'] } },
@@ -184,6 +185,38 @@ exports.calculatePayroll = async (req, res, next) => {
       results.push(recordObj);
     }
 
+    // Preserve historical APPROVED / PAID payroll records for deleted/suspended/inactive employees
+    if (req.user && ['ADMIN', 'SUPER_ADMIN'].includes((req.user.role || '').toUpperCase())) {
+      const includedUserIds = results.map((r) => r.userId?._id || r.userId).filter(Boolean);
+      const historicalPayrolls = await Payroll.find({
+        month,
+        status: { $in: ['APPROVED', 'PAID'] },
+        userId: { $nin: includedUserIds },
+      }).populate('userId', 'name email employeeId department designation salary status isDeleted');
+
+      for (const hp of historicalPayrolls) {
+        const recordObj = hp.toObject();
+        const empDoc = hp.userId;
+        recordObj.employee = empDoc
+          ? {
+              _id: empDoc._id,
+              name: empDoc.name,
+              email: empDoc.email,
+              employeeId: empDoc.employeeId,
+              department: empDoc.department,
+              designation: empDoc.designation,
+              salary: empDoc.salary,
+              status: empDoc.status,
+              isDeleted: empDoc.isDeleted,
+            }
+          : null;
+        recordObj.userId = empDoc?._id || hp.userId;
+        recordObj.isHistoricalInactive = true;
+        recordObj.attendanceChangedAfterApproval = false;
+        results.push(recordObj);
+      }
+    }
+
     // Summary KPIs
     const totalEmployees = results.length;
     const totalGrossSalary = results.reduce((acc, r) => acc + (r.earnings?.grossSalary || 0), 0);
@@ -246,8 +279,19 @@ exports.getEmployeeSalaryDetail = async (req, res, next) => {
 
     let payrollRecord = await Payroll.findOne({ userId: id, month: selectedMonth });
 
-    // If not found, compute live; if draft/calculated, keep live synced
+    // If not found, compute live only for active non-deleted users; never auto-create new draft payroll for deleted/inactive users
     if (!payrollRecord) {
+      if (employee.isDeleted || employee.status === 'DELETED' || employee.status === 'SUSPENDED' || employee.status === 'INACTIVE') {
+        const advanceLedger = await getEmployeeAdvanceSummary(id);
+        return res.status(200).json({
+          success: true,
+          month: selectedMonth,
+          employee,
+          payroll: null,
+          advanceLedger,
+          message: 'No saved payroll record for this inactive/deleted employee in the selected month.',
+        });
+      }
       const config = await getPayrollConfig();
       const calculated = await calculateEmployeePayroll(employee, selectedMonth, config);
       payrollRecord = await Payroll.create({
@@ -515,7 +559,9 @@ exports.sendPayslip = async (req, res, next) => {
     }
 
     // Permission check
-    if (req.user.role !== 'ADMIN' && req.user._id.toString() !== payroll.userId?._id?.toString()) {
+    const userRole = (req.user?.role || '').toUpperCase();
+    const isAdminUser = ['ADMIN', 'SUPER_ADMIN'].includes(userRole) || req.user?.employeeId === 'EMP001';
+    if (!isAdminUser && req.user._id.toString() !== payroll.userId?._id?.toString()) {
       return res.status(403).json({ success: false, message: 'Not authorized to send this payslip.' });
     }
 

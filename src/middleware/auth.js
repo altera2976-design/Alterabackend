@@ -59,14 +59,19 @@ const protect = async (req, res, next) => {
     }
 
     if (
+      user.isDeleted === true ||
+      user.status === "DELETED" ||
       user.status === "INACTIVE" ||
       user.status === "SUSPENDED" ||
-      user.accessStatus === "SUSPENDED"
+      user.accessStatus === "SUSPENDED" ||
+      user.accessStatus === "REJECTED"
     ) {
-      return res.status(403).json({
+      return res.status(401).json({
         success: false,
         message:
-          "Your account has not been authorized by Super Admin. Please contact Super Admin.",
+          user.isDeleted || user.status === "DELETED"
+            ? "This employee account has been deleted. Access is permanently blocked."
+            : "Your account has not been authorized by Super Admin. Please contact Super Admin.",
       });
     }
 
@@ -160,12 +165,21 @@ const checkPermission = (moduleName, action = "view") => {
       return next();
     }
 
-    // 2. Active status check
-    if (req.user?.status === "INACTIVE") {
+    // 2. Active & non-deleted status check
+    if (
+      req.user?.isDeleted === true ||
+      req.user?.status === "DELETED" ||
+      req.user?.status === "INACTIVE" ||
+      req.user?.status === "SUSPENDED" ||
+      req.user?.accessStatus === "SUSPENDED" ||
+      req.user?.accessStatus === "REJECTED"
+    ) {
       return res.status(403).json({
         success: false,
         message:
-          "Your account has been deactivated. Please contact the Super Admin.",
+          req.user?.isDeleted || req.user?.status === "DELETED"
+            ? "This account has been deleted. Please contact the Super Admin."
+            : "Your account has been deactivated. Please contact the Super Admin.",
       });
     }
 
@@ -222,6 +236,29 @@ const checkPermission = (moduleName, action = "view") => {
       reports: ["reports", "crm_reports"],
     };
 
+    const effectiveAction =
+      action.startsWith("view") ||
+      action === "viewSummary" ||
+      action === "viewDetails" ||
+      action === "download"
+        ? "view"
+        : action === "refund" ||
+          action === "assign" ||
+          action === "upload"
+        ? "edit"
+        : action;
+
+    // Modules whose mutations (create/edit/delete) are strictly Admin/Super Admin only
+    const ADMIN_ONLY_MUTATION_MODULES = new Set([
+      "payroll",
+      "salary",
+      "employees",
+      "administration",
+      "overtime",
+      "offerLetters",
+      "offer_letters",
+    ]);
+
     // Check Employee Native App Permissions (employeeAppPermissions) if defined
     const appPerms = req.user?.employeeAppPermissions;
     if (userRole === "EMPLOYEE" && appPerms && typeof appPerms === "object") {
@@ -235,6 +272,12 @@ const checkPermission = (moduleName, action = "view") => {
             });
           }
           if (appPerms[k] === true) {
+            if (effectiveAction !== "view" && ADMIN_ONLY_MUTATION_MODULES.has(moduleName)) {
+              return res.status(403).json({
+                success: false,
+                message: "Access Denied — Employees cannot modify payroll, salary, or administrative records.",
+              });
+            }
             return next();
           }
         }
@@ -257,18 +300,6 @@ const checkPermission = (moduleName, action = "view") => {
         break;
       }
     }
-
-    const effectiveAction =
-      action.startsWith("view") ||
-      action === "viewSummary" ||
-      action === "viewDetails" ||
-      action === "download"
-        ? "view"
-        : action === "refund" ||
-          action === "assign" ||
-          action === "upload"
-        ? "edit"
-        : action;
 
     if (modPerms !== undefined) {
       if (typeof modPerms === "boolean") {
@@ -304,8 +335,7 @@ const checkPermission = (moduleName, action = "view") => {
       }
     }
 
-    // Default: allow viewing resources for active authenticated users
-    // For active Admins with panel access, allow view if not explicitly revoked by Super Admin
+    // Default: allow viewing non-admin-restricted resources for active authenticated users
     if (effectiveAction === "view") {
       if (userRole === "ADMIN" || userRole.includes("ADMIN")) {
         if (
@@ -314,19 +344,23 @@ const checkPermission = (moduleName, action = "view") => {
         ) {
           return next();
         }
-      } else {
+      } else if (!ADMIN_ONLY_MUTATION_MODULES.has(moduleName)) {
         return next();
       }
     }
 
-    const managementRoles = [
+    // Operational management roles may create/edit field modules (CRM, tasks, projects, quotations)
+    // but NEVER admin-only financial/HR modules without explicit permission.
+    const fieldManagementRoles = [
       "MANAGER",
       "SALES",
       "PROJECT_MANAGER",
       "DESIGNER",
-      "EMPLOYEE",
     ];
-    if (managementRoles.some((r) => userRole.includes(r))) {
+    if (
+      !ADMIN_ONLY_MUTATION_MODULES.has(moduleName) &&
+      fieldManagementRoles.some((r) => userRole.includes(r))
+    ) {
       return next();
     }
 

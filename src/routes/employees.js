@@ -16,8 +16,11 @@ router.get("/permissions", employeeController.getMyAppPermissions);
 router.get("/my-permissions", employeeController.getMyAppPermissions);
 router.get("/tasks", taskController.getEmployeeTasks);
 
-// GET /api/employees & GET /api/users (Accessible for employee lists & dropdowns)
+// GET /api/employees & GET /api/users (Accessible for active employee lists & dropdowns; non-admins get stripped directory)
 router.get("/", employeeController.getAllEmployees);
+router.get("/deleted", authorize("ADMIN"), employeeController.getDeletedEmployees);
+router.post("/:id/restore", authorize("ADMIN"), employeeController.restoreEmployee);
+router.patch("/:id/restore", authorize("ADMIN"), employeeController.restoreEmployee);
 router.get(
   "/:id/app-permissions",
   authorize("ADMIN"),
@@ -53,7 +56,7 @@ router.patch(
   authorize("ADMIN"),
   employeeController.updateAppPermissions,
 );
-router.get("/:id", employeeController.getEmployee);
+router.get("/:id", authorize("ADMIN"), employeeController.getEmployee);
 
 // POST /api/employees
 router.post(

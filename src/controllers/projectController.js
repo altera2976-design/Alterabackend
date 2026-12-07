@@ -8,6 +8,7 @@ const Attendance = require("../models/Attendance");
 const Quotation = require("../models/Quotation");
 const User = require("../models/User");
 const googleDriveService = require("../services/googleDrive.service");
+const { createAndEmitNotification } = require("../utils/notificationHelper");
 
 // Helper: check if requester has administrative privileges
 const checkIsAdmin = (user) => {
@@ -235,10 +236,27 @@ exports.getProject = async (req, res, next) => {
  */
 exports.createProject = async (req, res, next) => {
   try {
-    const projectId = await generateProjectId(req.body.projectId);
+    let rawBody = { ...req.body };
+    if (rawBody.data && typeof rawBody.data === "string") {
+      try {
+        rawBody = { ...rawBody, ...JSON.parse(rawBody.data) };
+      } catch {
+        /* ignore */
+      }
+      delete rawBody.data;
+    }
+
+    if (!rawBody.client && rawBody.clientName) {
+      rawBody.client = rawBody.clientName;
+    }
+    if (!rawBody.projectAddress && rawBody.siteAddress) {
+      rawBody.projectAddress = rawBody.siteAddress;
+    }
+
+    const projectId = await generateProjectId(rawBody.projectId);
 
     // Default projectManager to creator if not provided
-    let projectManager = req.body.projectManager;
+    let projectManager = rawBody.projectManager;
     if (!projectManager || !projectManager.userId) {
       projectManager = {
         userId: req.user._id,
@@ -248,15 +266,17 @@ exports.createProject = async (req, res, next) => {
       };
     }
 
-    // Ensure creator is present in assignedTeam
-    let assignedTeam = Array.isArray(req.body.assignedTeam)
-      ? [...req.body.assignedTeam]
-      : [];
-    const hasCreator = assignedTeam.some(
-      (m) => m.userId && m.userId.toString() === req.user._id.toString(),
-    );
-    if (!hasCreator) {
-      assignedTeam.push({
+    // Deduplicate assignedTeam and ensure creator is present
+    const teamMap = new Map();
+    if (Array.isArray(rawBody.assignedTeam)) {
+      for (const m of rawBody.assignedTeam) {
+        if (m && m.userId && !teamMap.has(String(m.userId))) {
+          teamMap.set(String(m.userId), m);
+        }
+      }
+    }
+    if (!teamMap.has(String(req.user._id))) {
+      teamMap.set(String(req.user._id), {
         userId: req.user._id,
         name: req.user.name || "Admin",
         email: req.user.email || "",
@@ -265,19 +285,56 @@ exports.createProject = async (req, res, next) => {
         assignedAt: new Date(),
       });
     }
+    const assignedTeam = Array.from(teamMap.values());
+
+    // Handle Cover Image upload (multipart file or data:image base64) -> Google Drive CRM Files
+    let coverImage = typeof rawBody.image === "string" && !rawBody.image.includes("images.unsplash.com") ? rawBody.image : "";
+    let imageDriveFileId = "";
+    const uploadedCover = req.file || (Array.isArray(req.files) && req.files[0]);
+    if (uploadedCover || (typeof rawBody.image === "string" && rawBody.image.startsWith("data:")) || rawBody.imageBase64) {
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        file: uploadedCover,
+        dataUrl: typeof rawBody.image === "string" && rawBody.image.startsWith("data:") ? rawBody.image : undefined,
+        base64: rawBody.imageBase64,
+        fileName: uploadedCover?.originalname || `project_cover_${projectId}_${Date.now()}.jpg`,
+        mimeType: uploadedCover?.mimetype || "image/jpeg",
+        folderType: "CRM Files",
+      });
+      coverImage = driveRes.fileUrl;
+      imageDriveFileId = driveRes.driveFileId;
+    }
+
+    const approvedBudget = Number(rawBody.budget?.approvedBudget || rawBody.value || 0);
+    const estimatedBudget = Number(rawBody.budget?.estimatedBudget || approvedBudget || 0);
+    const paymentsReceived = Number(rawBody.paymentSummary?.paymentsReceived || 0);
 
     const projectData = {
-      ...req.body,
+      ...rawBody,
       projectId,
+      image: coverImage,
+      imageDriveFileId,
       projectType: Project.normalizeProjectType
-        ? Project.normalizeProjectType(req.body.projectType)
-        : req.body.projectType || "Interior",
+        ? Project.normalizeProjectType(rawBody.projectType)
+        : rawBody.projectType || "Interior",
+      budget: {
+        estimatedBudget,
+        approvedBudget,
+        actualCost: Number(rawBody.budget?.actualCost || 0),
+        revenue: Number(rawBody.budget?.revenue || approvedBudget),
+        expenses: Number(rawBody.budget?.expenses || 0),
+        profit: Number(rawBody.budget?.profit || 0),
+      },
+      value: Number(rawBody.value || approvedBudget),
+      paymentSummary: {
+        quotationValue: Number(rawBody.paymentSummary?.quotationValue || approvedBudget),
+        paymentsReceived,
+        pendingPayments: Math.max(0, Number(rawBody.paymentSummary?.quotationValue || approvedBudget) - paymentsReceived),
+      },
       projectManager,
       assignedTeam,
       createdBy: req.user._id,
     };
 
-    // Calculate initial tasks count if tasks provided
     projectData.tasks = 0;
     projectData.tasksCount = {
       total: 0,
@@ -298,24 +355,21 @@ exports.createProject = async (req, res, next) => {
       newValue: project.toObject(),
     });
 
-    // Notify assigned team members
-    if (project.assignedTeam && project.assignedTeam.length > 0) {
-      for (const member of project.assignedTeam) {
-        if (
-          member.userId &&
-          member.userId.toString() !== req.user._id.toString()
-        ) {
-          await Notification.create({
-            recipientId: member.userId,
-            senderId: req.user._id,
-            senderName: req.user.name,
-            title: "Assigned to New Project",
-            message: `You have been assigned as ${member.role} on project "${project.name}"`,
-            type: "PROJECT",
-            linkId: project._id.toString(),
-          });
-        }
-      }
+    // Notify assigned team members via DB + Socket.IO
+    const recipientIds = (project.assignedTeam || [])
+      .map((m) => m.userId)
+      .filter(Boolean);
+    if (recipientIds.length > 0) {
+      await createAndEmitNotification({
+        req,
+        recipientIds,
+        senderId: req.user._id,
+        senderName: req.user.name,
+        title: "Assigned to New Project",
+        message: `You have been assigned to project "${project.name}" (${project.projectId})`,
+        type: "PROJECT",
+        linkId: project._id.toString(),
+      });
     }
 
     emitSocket(req, "project:created", project);
@@ -357,14 +411,64 @@ exports.updateProject = async (req, res, next) => {
 
     const oldStatus = project.status;
     const oldProgress = project.progress;
-    const updates = { ...req.body };
-
-    // Disallow non-admins from modifying financial budgets
-    if (!isAdmin && updates.budget) {
-      delete updates.budget;
+    let updates = { ...req.body };
+    if (updates.data && typeof updates.data === "string") {
+      try {
+        updates = { ...updates, ...JSON.parse(updates.data) };
+      } catch {
+        /* ignore */
+      }
+      delete updates.data;
     }
-    if (!isAdmin && updates.value) {
+
+    // Disallow non-admins from modifying financial budgets or payment summary
+    if (!isAdmin) {
+      delete updates.budget;
       delete updates.value;
+      delete updates.paymentSummary;
+    }
+
+    // Handle Cover Image replacement -> Google Drive CRM Files
+    const uploadedCover = req.file || (Array.isArray(req.files) && req.files[0]);
+    if (uploadedCover || (typeof updates.image === "string" && updates.image.startsWith("data:")) || updates.imageBase64) {
+      const previousCoverDriveId = project.imageDriveFileId || googleDriveService.extractDriveFileId(project.image);
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        file: uploadedCover,
+        dataUrl: typeof updates.image === "string" && updates.image.startsWith("data:") ? updates.image : undefined,
+        base64: updates.imageBase64,
+        fileName: uploadedCover?.originalname || `project_cover_${project.projectId}_${Date.now()}.jpg`,
+        mimeType: uploadedCover?.mimetype || "image/jpeg",
+        folderType: "CRM Files",
+      });
+      updates.image = driveRes.fileUrl;
+      updates.imageDriveFileId = driveRes.driveFileId;
+      delete updates.imageBase64;
+      if (previousCoverDriveId && previousCoverDriveId !== driveRes.driveFileId) {
+        googleDriveService.deleteFileFromDrive(previousCoverDriveId).catch(() => {});
+      }
+    }
+
+    // Deduplicate assignedTeam if sent directly in PUT
+    if (Array.isArray(updates.assignedTeam)) {
+      const dedup = new Map();
+      for (const m of updates.assignedTeam) {
+        if (m && m.userId && !dedup.has(String(m.userId))) {
+          dedup.set(String(m.userId), m);
+        }
+      }
+      updates.assignedTeam = Array.from(dedup.values());
+    }
+
+    // Recalculate pendingPayments if admin updated budget/payments
+    if (isAdmin && (updates.budget || updates.value !== undefined || updates.paymentSummary)) {
+      const approved = Number(updates.budget?.approvedBudget ?? updates.value ?? project.budget?.approvedBudget ?? project.value ?? 0);
+      const received = Number(updates.paymentSummary?.paymentsReceived ?? project.paymentSummary?.paymentsReceived ?? 0);
+      const qVal = Number(updates.paymentSummary?.quotationValue ?? approved);
+      updates.paymentSummary = {
+        quotationValue: qVal,
+        paymentsReceived: received,
+        pendingPayments: Math.max(0, qVal - received),
+      };
     }
 
     // Auto-update status if progress is 100
@@ -395,6 +499,23 @@ exports.updateProject = async (req, res, next) => {
       oldValue: { status: oldStatus, progress: oldProgress },
       newValue: { status: project.status, progress: project.progress },
     });
+
+    // Notify assigned team on important updates
+    if (oldStatus !== project.status || updates.deadline || updates.expectedCompletionDate || updates.priority) {
+      const teamIds = (project.assignedTeam || []).map((m) => m.userId).filter(Boolean);
+      if (teamIds.length > 0) {
+        await createAndEmitNotification({
+          req,
+          recipientIds: teamIds,
+          senderId: req.user._id,
+          senderName: req.user.name,
+          title: `Project Updated: ${project.name}`,
+          message: `Project "${project.name}" was updated (Status: ${project.status}, Progress: ${project.progress}%).`,
+          type: "PROJECT",
+          linkId: project._id.toString(),
+        });
+      }
+    }
 
     emitSocket(req, "project:updated", project);
 
@@ -454,11 +575,21 @@ exports.assignTeamMember = async (req, res, next) => {
         .json({ success: false, message: "Project not found" });
     }
 
+    const isAdmin = checkIsAdmin(req.user);
+    const isPM = project.projectManager?.userId?.toString() === req.user._id.toString();
+    const isOwner = project.createdBy?.toString() === req.user._id.toString();
+    if (!isAdmin && !isPM && !isOwner) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only Admins or Project Managers can assign team members.",
+      });
+    }
+
     const employee = await User.findById(userId);
-    if (!employee) {
+    if (!employee || employee.isDeleted || employee.status === "DELETED") {
       return res
         .status(404)
-        .json({ success: false, message: "Employee not found" });
+        .json({ success: false, message: "Active employee not found (deleted employees cannot be assigned)." });
     }
 
     const existingIndex = project.assignedTeam.findIndex(
@@ -483,17 +614,18 @@ exports.assignTeamMember = async (req, res, next) => {
 
     await logAudit({
       req,
-      action: "EMPLOYEE_ASSIGNED",
+      action: existingIndex >= 0 ? "EMPLOYEE_ROLE_UPDATED" : "EMPLOYEE_ASSIGNED",
       project,
-      description: `Assigned ${employee.name} as ${role || "Team Member"} to project "${project.name}"`,
+      description: `${existingIndex >= 0 ? "Updated role of" : "Assigned"} ${employee.name} as ${role || "Team Member"} on project "${project.name}"`,
     });
 
-    await Notification.create({
+    await createAndEmitNotification({
+      req,
       recipientId: employee._id,
       senderId: req.user._id,
       senderName: req.user.name,
-      title: "Project Assignment",
-      message: `You were assigned as ${role || "Team Member"} to "${project.name}"`,
+      title: existingIndex >= 0 ? "Project Role Updated" : "Project Assignment",
+      message: `You were ${existingIndex >= 0 ? "updated" : "assigned"} as ${role || "Team Member"} on "${project.name}"`,
       type: "PROJECT",
       linkId: project._id.toString(),
     });
@@ -519,6 +651,19 @@ exports.removeTeamMember = async (req, res, next) => {
         .json({ success: false, message: "Project not found" });
     }
 
+    const isAdmin = checkIsAdmin(req.user);
+    const isPM = project.projectManager?.userId?.toString() === req.user._id.toString();
+    const isOwner = project.createdBy?.toString() === req.user._id.toString();
+    if (!isAdmin && !isPM && !isOwner) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Only Admins or Project Managers can remove team members.",
+      });
+    }
+
+    const removedMember = project.assignedTeam.find(
+      (m) => m.userId.toString() === req.params.userId.toString(),
+    );
     project.assignedTeam = project.assignedTeam.filter(
       (m) => m.userId.toString() !== req.params.userId.toString(),
     );
@@ -528,7 +673,7 @@ exports.removeTeamMember = async (req, res, next) => {
       req,
       action: "EMPLOYEE_REMOVED",
       project,
-      description: `Removed team member from project "${project.name}"`,
+      description: `Removed ${removedMember?.name || "team member"} from project "${project.name}"`,
     });
 
     emitSocket(req, "project:updated", project);
@@ -819,10 +964,39 @@ exports.getProjectPhotos = async (req, res, next) => {
  */
 exports.getProjectTimeline = async (req, res, next) => {
   try {
-    const logs = await AuditLog.find({ projectId: req.params.id })
-      .sort({ createdAt: -1 })
-      .limit(50);
-    res.status(200).json({ success: true, data: logs });
+    const projectId = req.params.id;
+    const Design = require("../models/Design");
+    const SiteVisit = require("../models/SiteVisit");
+
+    const [logs, designs, visits] = await Promise.all([
+      AuditLog.find({ projectId }).sort({ createdAt: -1 }).limit(80).lean(),
+      Design.find({ projectId }).sort({ createdAt: -1 }).limit(20).lean().catch(() => []),
+      SiteVisit.find({ projectId }).sort({ visitDate: -1 }).limit(20).lean().catch(() => []),
+    ]);
+
+    const timeline = [...logs];
+    for (const d of designs) {
+      timeline.push({
+        _id: `design_${d._id}`,
+        action: "DESIGN_UPLOADED",
+        userName: d.designerName || "Architect",
+        description: `Uploaded ${d.type || "Design"}: ${d.title}`,
+        attachment: d.fileUrl || "",
+        createdAt: d.createdAt,
+      });
+    }
+    for (const v of visits) {
+      timeline.push({
+        _id: `visit_${v._id}`,
+        action: "SITE_VISIT_LOGGED",
+        userName: v.employeeName || "Site Supervisor",
+        description: `Logged site visit${v.gpsLocation?.address ? ` at ${v.gpsLocation.address}` : ""}: ${v.notes || ""}`.trim(),
+        createdAt: v.visitDate || v.createdAt,
+      });
+    }
+
+    timeline.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+    res.status(200).json({ success: true, data: timeline.slice(0, 100) });
   } catch (error) {
     next(error);
   }

@@ -166,13 +166,30 @@ exports.createLead = async (req, res, next) => {
       targetModel: 'Lead',
     }).catch(() => {});
 
-    // Notification
-    await Notification.create({
-      title: 'New Lead Received',
-      message: `Lead ${lead.leadNumber} (${lead.name}) for ${lead.propertyType} ${lead.requirement}`,
-      type: 'LEAD',
-      priority: 'MEDIUM',
-    }).catch(() => {});
+    // Notification to active admins
+    try {
+      const User = require('../models/User');
+      const { createAndEmitNotification } = require('../utils/notificationHelper');
+      const admins = await User.find({
+        role: { $in: ['ADMIN', 'SUPER_ADMIN'] },
+        isDeleted: { $ne: true },
+        status: 'ACTIVE',
+      }).select('_id').lean();
+      if (admins.length > 0) {
+        await createAndEmitNotification({
+          req,
+          recipientIds: admins.map((a) => a._id),
+          senderId: req.user?._id,
+          senderName: req.user?.name || 'System',
+          title: 'New Lead Received',
+          message: `Lead ${lead.leadNumber} (${lead.name}) for ${lead.propertyType} ${lead.requirement}`,
+          type: 'SYSTEM',
+          linkId: String(lead._id),
+        });
+      }
+    } catch {
+      // Non-blocking
+    }
 
     const io = req.app.get('io');
     if (io) {

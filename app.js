@@ -59,6 +59,12 @@ app.use(
 
 // ── Static uploaded files (selfies, documents) & public assets ────────────────
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+app.use("/uploads", (req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Uploaded file not found on server storage: ${req.originalUrl}`,
+  });
+});
 app.use("/hardware-accessories", express.static(path.join(__dirname, "public/hardware-accessories")));
 app.use(express.static(path.join(__dirname, "public")));
 

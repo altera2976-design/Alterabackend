@@ -6,10 +6,10 @@ const projectController = require('../controllers/projectController');
 
 router.use(protect); // All project routes require auth
 
-// Projects list & create
+// Projects list & create (supports optional cover image upload -> Google Drive CRM Files)
 router.route('/')
   .get(projectController.getProjects)
-  .post(checkPermission('projects', 'create'), projectController.createProject);
+  .post(checkPermission('projects', 'create'), handleUpload('image', 1), projectController.createProject);
 
 // Convert Quotation to Project
 router.post('/convert-quotation/:quotationId', checkPermission('projects', 'create'), projectController.convertQuotationToProject);
@@ -17,7 +17,7 @@ router.post('/convert-quotation/:quotationId', checkPermission('projects', 'crea
 // Single project operations
 router.route('/:id')
   .get(checkPermission('projects', 'view'), projectController.getProject)
-  .put(checkPermission('projects', 'edit'), projectController.updateProject)
+  .put(checkPermission('projects', 'edit'), handleUpload('image', 1), projectController.updateProject)
   .delete(checkPermission('projects', 'delete'), projectController.deleteProject);
 
 // Team assignments
