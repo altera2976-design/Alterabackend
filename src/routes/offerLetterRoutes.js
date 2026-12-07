@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { protect, checkPermission } = require('../middleware/auth');
+const { handleUpload } = require('../middleware/upload');
 const {
   createOfferLetter,
   getOfferLetters,
@@ -9,6 +10,7 @@ const {
   deleteOfferLetter,
   releaseOfferLetter,
   sendOfferLetterEmailAction,
+  syncOfferLetterPdfToDrive,
   revokeOfferLetter,
   getPublicOfferLetter,
   acceptPublicOfferLetter,
@@ -29,6 +31,7 @@ router.get('/:id', checkPermission('offerLetters', 'view'), getOfferLetterById);
 router.put('/:id', checkPermission('offerLetters', 'edit'), updateOfferLetter);
 router.delete('/:id', checkPermission('offerLetters', 'delete'), deleteOfferLetter);
 
+router.post('/:id/sync-pdf', checkPermission('offerLetters', 'view'), handleUpload('pdf', 1), syncOfferLetterPdfToDrive);
 router.post('/:id/release', releaseOfferLetter);
 router.post('/:id/send-email', sendOfferLetterEmailAction);
 router.post('/:id/revoke', revokeOfferLetter);

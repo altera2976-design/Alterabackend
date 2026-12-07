@@ -4,6 +4,7 @@ const router = express.Router();
 
 const authController = require('../controllers/authController');
 const { protect, authorize } = require('../middleware/auth');
+const { handleUpload } = require('../middleware/upload');
 const validate = require('../middleware/validate');
 const { authLimiter, forgotPasswordLimiter, resetPasswordLimiter, verifyOtpLimiter } = require('../middleware/rateLimiter');
 
@@ -63,8 +64,8 @@ router.get('/me', protect, authController.getMe);
 // PUT /api/auth/profile  (protected)
 router.put('/profile', protect, authController.updateProfile);
 
-// POST /api/auth/profile-image (protected)
-router.post('/profile-image', protect, authController.uploadProfileImage);
+// POST /api/auth/profile-image (protected — stored in Google Drive Employee Documents)
+router.post('/profile-image', protect, handleUpload('image', 1), authController.uploadProfileImage);
 
 // POST /api/auth/change-password (protected)
 router.post('/change-password', protect, authController.changePassword);

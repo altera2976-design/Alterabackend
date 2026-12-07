@@ -3,6 +3,7 @@ const Project = require('../models/Project');
 const AuditLog = require('../models/AuditLog');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
+const googleDriveService = require('../services/googleDrive.service');
 
 const emitSocket = (req, event, data) => {
   try {
@@ -55,6 +56,20 @@ exports.reportIssue = async (req, res, next) => {
     const count = await ProjectIssue.countDocuments({ projectId });
     const issueId = `ISS-${project.projectId.replace('PR-', '')}-${String(count + 1).padStart(3, '0')}`;
 
+    let finalPhoto = photo || '';
+    const uploadedFile = req.file || (Array.isArray(req.files) && req.files[0]);
+    if (uploadedFile || (typeof finalPhoto === 'string' && finalPhoto.startsWith('data:')) || req.body.photoBase64) {
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        file: uploadedFile,
+        dataUrl: typeof finalPhoto === 'string' && finalPhoto.startsWith('data:') ? finalPhoto : undefined,
+        base64: req.body.photoBase64,
+        fileName: uploadedFile?.originalname || `issue_${issueId}_${Date.now()}.jpg`,
+        mimeType: uploadedFile?.mimetype || 'image/jpeg',
+        folderType: 'CRM Files',
+      });
+      finalPhoto = driveRes.fileUrl;
+    }
+
     const issue = await ProjectIssue.create({
       issueId,
       projectId: project._id,
@@ -66,7 +81,7 @@ exports.reportIssue = async (req, res, next) => {
       status: 'Open',
       reportedBy: req.user._id,
       reportedByName: req.user.name,
-      photo: photo || '',
+      photo: finalPhoto,
     });
 
     // Audit log
@@ -78,7 +93,7 @@ exports.reportIssue = async (req, res, next) => {
       projectId: project._id,
       projectName: project.name,
       description: `${req.user.name} reported issue "${title}" (${issue.priority}) on project "${project.name}"`,
-      attachment: photo || '',
+      attachment: finalPhoto,
     });
 
     // Notify all admins

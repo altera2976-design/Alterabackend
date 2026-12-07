@@ -7,6 +7,7 @@ const Notification = require("../models/Notification");
 const Attendance = require("../models/Attendance");
 const Quotation = require("../models/Quotation");
 const User = require("../models/User");
+const googleDriveService = require("../services/googleDrive.service");
 
 // Helper: check if requester has administrative privileges
 const checkIsAdmin = (user) => {
@@ -540,17 +541,10 @@ exports.removeTeamMember = async (req, res, next) => {
 
 /**
  * POST /api/projects/:id/files
- * Upload a document or file with category
+ * Upload a document or file with category -> stored in Google Drive (CRM Files)
  */
 exports.uploadProjectFile = async (req, res, next) => {
   try {
-    const { name, url, category, size } = req.body;
-    if (!name || !url) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Name and URL are required" });
-    }
-
     const project = await Project.findById(req.params.id);
     if (!project) {
       return res
@@ -558,26 +552,94 @@ exports.uploadProjectFile = async (req, res, next) => {
         .json({ success: false, message: "Project not found" });
     }
 
-    const newAttachment = {
-      name,
-      url,
-      category: category || "Other",
-      size: size || 0,
-      uploadedBy: req.user._id,
-      uploadedByName: req.user.name,
-      uploadedAt: new Date(),
-    };
+    const { name, url, category, size, base64Data, base64, mimeType } = req.body;
+    const rawFiles = Array.isArray(req.files)
+      ? req.files
+      : req.files && typeof req.files === "object"
+      ? Object.values(req.files).flat().filter(Boolean)
+      : req.file
+      ? [req.file]
+      : [];
 
-    project.attachments.push(newAttachment);
+    const createdAttachments = [];
+
+    if (rawFiles.length > 0) {
+      for (const file of rawFiles) {
+        const driveRes = await googleDriveService.uploadSourceToDrive({
+          file,
+          fileName: name || file.originalname,
+          mimeType: file.mimetype,
+          folderType: "CRM Files",
+        });
+        const newAtt = {
+          name: name || file.originalname || driveRes.fileName,
+          url: driveRes.fileUrl,
+          driveFileId: driveRes.driveFileId,
+          driveUrl: driveRes.driveUrl,
+          fileType: driveRes.mimeType,
+          folderType: "CRM Files",
+          category: category || "Other",
+          size: driveRes.fileSize || file.size || 0,
+          uploadedBy: req.user._id,
+          uploadedByName: req.user.name,
+          uploadedAt: new Date(),
+        };
+        project.attachments.push(newAtt);
+        createdAttachments.push(newAtt);
+      }
+    } else if (base64Data || base64 || (typeof url === "string" && url.startsWith("data:"))) {
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        dataUrl: typeof url === "string" && url.startsWith("data:") ? url : undefined,
+        base64: base64Data || base64,
+        fileName: name || `project_file_${Date.now()}`,
+        mimeType: mimeType || "application/octet-stream",
+        folderType: "CRM Files",
+      });
+      const newAtt = {
+        name: name || driveRes.fileName,
+        url: driveRes.fileUrl,
+        driveFileId: driveRes.driveFileId,
+        driveUrl: driveRes.driveUrl,
+        fileType: driveRes.mimeType,
+        folderType: "CRM Files",
+        category: category || "Other",
+        size: driveRes.fileSize || size || 0,
+        uploadedBy: req.user._id,
+        uploadedByName: req.user.name,
+        uploadedAt: new Date(),
+      };
+      project.attachments.push(newAtt);
+      createdAttachments.push(newAtt);
+    } else if (name && url) {
+      const newAtt = {
+        name,
+        url,
+        category: category || "Other",
+        size: size || 0,
+        folderType: "CRM Files",
+        uploadedBy: req.user._id,
+        uploadedByName: req.user.name,
+        uploadedAt: new Date(),
+      };
+      project.attachments.push(newAtt);
+      createdAttachments.push(newAtt);
+    } else {
+      return res
+        .status(400)
+        .json({ success: false, message: "File attachment or name/URL is required" });
+    }
+
     await project.save();
 
-    await logAudit({
-      req,
-      action: "FILE_UPLOADED",
-      project,
-      description: `Uploaded document "${name}" (${category})`,
-      attachment: url,
-    });
+    for (const att of createdAttachments) {
+      await logAudit({
+        req,
+        action: "FILE_UPLOADED",
+        project,
+        description: `Uploaded document "${att.name}" (${att.category})`,
+        attachment: att.url,
+      });
+    }
 
     emitSocket(req, "project:updated", project);
 
@@ -589,7 +651,7 @@ exports.uploadProjectFile = async (req, res, next) => {
 
 /**
  * DELETE /api/projects/:id/files/:fileId
- * Delete project file: Admin or original uploader
+ * Delete project file: Admin or original uploader (also deletes from Google Drive)
  */
 exports.deleteProjectFile = async (req, res, next) => {
   try {
@@ -618,8 +680,13 @@ exports.deleteProjectFile = async (req, res, next) => {
       });
     }
 
+    const driveId = file.driveFileId || googleDriveService.extractDriveFileId(file.url || file.driveUrl);
     file.deleteOne();
     await project.save();
+
+    if (driveId) {
+      googleDriveService.deleteFileFromDrive(driveId).catch(() => {});
+    }
 
     await logAudit({
       req,
@@ -640,15 +707,17 @@ exports.deleteProjectFile = async (req, res, next) => {
 
 /**
  * POST /api/projects/:id/photos
- * Upload a progress / site photo
+ * Upload a progress / site photo -> stored in Google Drive (CRM Files)
  */
 exports.uploadProgressPhoto = async (req, res, next) => {
   try {
-    const { photoUrl, description, location, category, taskId } = req.body;
-    if (!photoUrl) {
+    const { photoUrl, photoBase64, fileName, mimeType, description, location, category, taskId } = req.body;
+    const uploadedFile = req.file || (Array.isArray(req.files) && req.files[0]);
+
+    if (!uploadedFile && !photoBase64 && !photoUrl) {
       return res
         .status(400)
-        .json({ success: false, message: "photoUrl is required" });
+        .json({ success: false, message: "Photo file or photoUrl is required" });
     }
 
     const project = await Project.findById(req.params.id);
@@ -658,15 +727,45 @@ exports.uploadProgressPhoto = async (req, res, next) => {
         .json({ success: false, message: "Project not found" });
     }
 
+    let finalPhotoUrl = photoUrl;
+    let driveFileId = "";
+    let driveUrl = "";
+
+    if (uploadedFile || photoBase64 || (typeof photoUrl === "string" && photoUrl.startsWith("data:"))) {
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        file: uploadedFile,
+        dataUrl: typeof photoUrl === "string" && photoUrl.startsWith("data:") ? photoUrl : undefined,
+        base64: photoBase64,
+        fileName: fileName || uploadedFile?.originalname || `site_photo_${project.projectId || project._id}_${Date.now()}.jpg`,
+        mimeType: mimeType || uploadedFile?.mimetype || "image/jpeg",
+        folderType: "CRM Files",
+      });
+      driveFileId = driveRes.driveFileId;
+      driveUrl = driveRes.driveUrl;
+      finalPhotoUrl = driveRes.fileUrl;
+    }
+
+    let parsedLocation = location || null;
+    if (typeof parsedLocation === "string") {
+      try {
+        parsedLocation = JSON.parse(parsedLocation);
+      } catch {
+        parsedLocation = { address: parsedLocation };
+      }
+    }
+
     const photo = await ProjectPhoto.create({
       projectId: project._id,
       projectName: project.name,
       taskId: taskId || null,
       uploadedBy: req.user._id,
       uploadedByName: req.user.name,
-      photoUrl,
+      photoUrl: finalPhotoUrl,
+      driveFileId,
+      driveUrl,
+      folderType: "CRM Files",
       description: description || "",
-      location: location || null,
+      location: parsedLocation,
       category: category || "Progress",
       capturedAt: new Date(),
     });
@@ -676,7 +775,7 @@ exports.uploadProgressPhoto = async (req, res, next) => {
       action: "PHOTO_UPLOADED",
       project,
       description: `${req.user.name} uploaded site photo: ${description || "Progress update"}`,
-      attachment: photoUrl,
+      attachment: finalPhotoUrl,
     });
 
     emitSocket(req, "project:photo", photo);

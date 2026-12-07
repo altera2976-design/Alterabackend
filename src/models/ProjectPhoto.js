@@ -29,6 +29,18 @@ const ProjectPhotoSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    driveFileId: {
+      type: String,
+      default: '',
+    },
+    driveUrl: {
+      type: String,
+      default: '',
+    },
+    folderType: {
+      type: String,
+      default: 'CRM Files',
+    },
     description: {
       type: String,
       default: '',

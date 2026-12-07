@@ -233,6 +233,10 @@ const ProjectSchema = new mongoose.Schema(
       {
         name: { type: String, required: true },
         url: { type: String, required: true },
+        driveFileId: { type: String, default: '' },
+        driveUrl: { type: String, default: '' },
+        fileType: { type: String, default: '' },
+        folderType: { type: String, default: 'CRM Files' },
         category: {
           type: String,
           enum: [

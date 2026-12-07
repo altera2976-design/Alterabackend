@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const controller = require('../controllers/projectExecutionController');
 const { protect } = require('../middleware/auth');
+const { handleUpload, uploadConfig } = require('../middleware/upload');
 
 router.use(protect);
 
@@ -22,7 +23,7 @@ router.post('/projects/:projectId/measurements', controller.createMeasurement);
 
 // Designs
 router.get('/projects/:projectId/designs', controller.getDesigns);
-router.post('/projects/:projectId/designs', controller.createDesign);
+router.post('/projects/:projectId/designs', handleUpload('file', 1), controller.createDesign);
 router.patch('/projects/:projectId/designs/:designId/approval', controller.updateDesignApproval);
 
 // Materials Catalog
@@ -37,7 +38,7 @@ router.patch('/procurement/:id/status', controller.updateProcurementStatus);
 
 // Site Visits
 router.get('/projects/:projectId/site-visits', controller.getSiteVisits);
-router.post('/projects/:projectId/site-visits', controller.createSiteVisit);
+router.post('/projects/:projectId/site-visits', handleUpload('photos', uploadConfig.MAX_UPLOAD_FILES), controller.createSiteVisit);
 
 // Teams & Hierarchy Assignment
 router.get('/teams', controller.getTeams);

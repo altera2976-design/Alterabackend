@@ -20,7 +20,7 @@ router.post('/config/options', checkPermission('quotation', 'edit'), quotationCo
 // Quotation summary KPIs
 router.get('/summary', checkPermission('quotation', 'view'), quotationController.getQuotationSummary);
 
-const { handleUploadFields, uploadConfig } = require('../middleware/upload');
+const { handleUpload, handleUploadFields, uploadConfig } = require('../middleware/upload');
 
 // Quotation CRUD (supports both accessory 'images' and general 'attachments' up to MAX_FILE_SIZE_MB each)
 router.get('/', checkPermission('quotation', 'view'), quotationController.getQuotations);
@@ -52,6 +52,7 @@ router.put(
 router.delete('/:id', checkPermission('quotation', 'delete'), quotationController.deleteQuotation);
 
 // Quotation specific actions & transactions
+router.post('/:id/sync-pdf', checkPermission('quotation', 'view'), handleUpload('pdf', 1), quotationController.syncQuotationPdfToDrive);
 router.get('/:id/transactions', checkPermission('quotation', 'view'), quotationController.getQuotationTransactions);
 router.post('/:id/transactions', checkPermission('quotation', 'edit'), quotationController.addQuotationTransaction);
 router.post('/:id/send', checkPermission('quotation', 'edit'), quotationController.sendQuotation);

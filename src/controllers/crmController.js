@@ -5,6 +5,84 @@ const Consultation = require('../models/Consultation');
 const Project = require('../models/Project');
 const AuditLog = require('../models/AuditLog');
 const Notification = require('../models/Notification');
+const googleDriveService = require('../services/googleDrive.service');
+
+async function persistCrmLeadFiles(req, userId = null) {
+  const uploaded = [];
+  const rawFiles = Array.isArray(req.files)
+    ? req.files
+    : req.file
+    ? [req.file]
+    : [];
+
+  for (const file of rawFiles) {
+    const driveRes = await googleDriveService.uploadSourceToDrive({
+      file,
+      fileName: file.originalname,
+      mimeType: file.mimetype,
+      folderType: 'CRM Files',
+    });
+    uploaded.push({
+      fileName: driveRes.fileName,
+      originalName: file.originalname || driveRes.fileName,
+      driveFileId: driveRes.driveFileId,
+      driveUrl: driveRes.driveUrl,
+      fileUrl: driveRes.fileUrl,
+      fileType: driveRes.mimeType,
+      fileSize: driveRes.fileSize,
+      folderType: 'CRM Files',
+      uploadedBy: userId || undefined,
+      uploadedAt: new Date(),
+    });
+  }
+
+  let bodyAttachments = req.body?.attachments;
+  if (typeof bodyAttachments === 'string') {
+    try {
+      bodyAttachments = JSON.parse(bodyAttachments);
+    } catch {
+      bodyAttachments = [];
+    }
+  }
+  if (Array.isArray(bodyAttachments)) {
+    for (const att of bodyAttachments) {
+      if (att && (att.base64Data || att.base64 || (typeof att.fileUrl === 'string' && att.fileUrl.startsWith('data:')))) {
+        const driveRes = await googleDriveService.uploadSourceToDrive({
+          dataUrl: typeof att.fileUrl === 'string' && att.fileUrl.startsWith('data:') ? att.fileUrl : undefined,
+          base64: att.base64Data || att.base64,
+          fileName: att.originalName || att.fileName || `crm_file_${Date.now()}`,
+          mimeType: att.fileType || att.mimeType,
+          folderType: 'CRM Files',
+        });
+        uploaded.push({
+          fileName: driveRes.fileName,
+          originalName: att.originalName || att.fileName || driveRes.fileName,
+          driveFileId: driveRes.driveFileId,
+          driveUrl: driveRes.driveUrl,
+          fileUrl: driveRes.fileUrl,
+          fileType: driveRes.mimeType,
+          fileSize: driveRes.fileSize,
+          folderType: 'CRM Files',
+          uploadedBy: userId || undefined,
+          uploadedAt: new Date(),
+        });
+      }
+    }
+  }
+
+  return uploaded;
+}
+
+function parseLeadBody(req) {
+  if (req.body?.data && typeof req.body.data === 'string') {
+    try {
+      return { ...req.body, ...JSON.parse(req.body.data) };
+    } catch {
+      return req.body;
+    }
+  }
+  return req.body || {};
+}
 
 // ==========================================
 // 1. LEADS
@@ -33,7 +111,8 @@ exports.getLeads = async (req, res, next) => {
 
 exports.createLead = async (req, res, next) => {
   try {
-    const { name, phone } = req.body;
+    const parsedBody = parseLeadBody(req);
+    const { name, phone } = parsedBody;
     if (!name || !String(name).trim()) {
       return res.status(400).json({ success: false, message: 'Name is required' });
     }
@@ -53,21 +132,28 @@ exports.createLead = async (req, res, next) => {
       'Other',
     ];
 
-    let leadSource = req.body.leadSource || 'Mobile App';
+    let leadSource = parsedBody.leadSource || 'Mobile App';
     if (!ALLOWED_LEAD_SOURCES.includes(leadSource)) {
       leadSource = 'Other';
     }
 
+    const uploadedAttachments = await persistCrmLeadFiles(req, req.user?._id);
+    const existingAttachments = Array.isArray(parsedBody.attachments)
+      ? parsedBody.attachments.filter((a) => a && a.driveFileId)
+      : [];
+
     const count = await Lead.countDocuments();
     const leadNumber = `LD-${String(count + 1).padStart(5, '0')}`;
     const leadData = {
-      ...req.body,
+      ...parsedBody,
       name: String(name).trim(),
       phone: String(phone).trim(),
       leadSource,
       leadNumber,
-      stageHistory: [{ stage: req.body.status || 'New Lead', note: 'Lead initially registered' }],
+      attachments: [...existingAttachments, ...uploadedAttachments],
+      stageHistory: [{ stage: parsedBody.status || 'New Lead', note: 'Lead initially registered' }],
     };
+    delete leadData.data;
 
     const lead = await Lead.create(leadData);
 
@@ -106,14 +192,22 @@ exports.updateLead = async (req, res, next) => {
     const lead = await Lead.findById(req.params.id);
     if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
 
-    if (req.body.status && req.body.status !== lead.status) {
+    const parsedBody = parseLeadBody(req);
+    delete parsedBody.data;
+
+    if (parsedBody.status && parsedBody.status !== lead.status) {
       lead.stageHistory.push({
-        stage: req.body.status,
-        note: req.body.stageNote || `Stage progressed to ${req.body.status}`,
+        stage: parsedBody.status,
+        note: parsedBody.stageNote || `Stage progressed to ${parsedBody.status}`,
       });
     }
 
-    Object.assign(lead, req.body);
+    const newlyUploaded = await persistCrmLeadFiles(req, req.user?._id);
+    const { attachments: _ignored, ...restFields } = parsedBody;
+    Object.assign(lead, restFields);
+    if (newlyUploaded.length > 0) {
+      lead.attachments.push(...newlyUploaded);
+    }
     await lead.save();
 
     const io = req.app.get('io');
@@ -128,10 +222,75 @@ exports.updateLead = async (req, res, next) => {
   }
 };
 
+exports.uploadLeadAttachments = async (req, res, next) => {
+  try {
+    const lead = await Lead.findById(req.params.id);
+    if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
+
+    const newlyUploaded = await persistCrmLeadFiles(req, req.user?._id);
+    if (newlyUploaded.length === 0) {
+      return res.status(400).json({ success: false, message: 'No valid files provided for upload.' });
+    }
+
+    lead.attachments.push(...newlyUploaded);
+    await lead.save();
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('crm_updated', { type: 'LEAD_UPDATED', lead });
+    }
+
+    res.status(201).json({
+      success: true,
+      message: `${newlyUploaded.length} file(s) uploaded to Google Drive (CRM Files).`,
+      attachments: lead.attachments,
+      data: lead,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteLeadAttachment = async (req, res, next) => {
+  try {
+    const lead = await Lead.findById(req.params.id);
+    if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
+
+    const att = lead.attachments.id(req.params.attachmentId);
+    if (!att) return res.status(404).json({ success: false, message: 'Attachment not found' });
+
+    const driveId = att.driveFileId || googleDriveService.extractDriveFileId(att.fileUrl || att.driveUrl);
+    att.deleteOne();
+    await lead.save();
+
+    if (driveId) {
+      googleDriveService.deleteFileFromDrive(driveId).catch(() => {});
+    }
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('crm_updated', { type: 'LEAD_UPDATED', lead });
+    }
+
+    res.status(200).json({ success: true, message: 'CRM file deleted successfully.', attachments: lead.attachments, data: lead });
+  } catch (error) {
+    next(error);
+  }
+};
+
 exports.deleteLead = async (req, res, next) => {
   try {
     const lead = await Lead.findByIdAndDelete(req.params.id);
     if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
+
+    if (Array.isArray(lead.attachments)) {
+      for (const att of lead.attachments) {
+        const driveId = att.driveFileId || googleDriveService.extractDriveFileId(att.fileUrl || att.driveUrl);
+        if (driveId) {
+          googleDriveService.deleteFileFromDrive(driveId).catch(() => {});
+        }
+      }
+    }
 
     const io = req.app.get('io');
     if (io) {

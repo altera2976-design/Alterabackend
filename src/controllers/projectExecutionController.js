@@ -10,6 +10,7 @@ const LeaveRequest = require('../models/LeaveRequest');
 const Project = require('../models/Project');
 const Task = require('../models/Task');
 const AuditLog = require('../models/AuditLog');
+const googleDriveService = require('../services/googleDrive.service');
 
 // ==========================================
 // 1. PROJECT ROOMS / AREAS
@@ -149,8 +150,24 @@ exports.getDesigns = async (req, res, next) => {
 
 exports.createDesign = async (req, res, next) => {
   try {
+    let finalFileUrl = req.body.fileUrl || '';
+    const uploadedFile = req.file || (Array.isArray(req.files) && req.files[0]);
+
+    if (uploadedFile || (typeof finalFileUrl === 'string' && finalFileUrl.startsWith('data:')) || req.body.base64Data) {
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        file: uploadedFile,
+        dataUrl: typeof finalFileUrl === 'string' && finalFileUrl.startsWith('data:') ? finalFileUrl : undefined,
+        base64: req.body.base64Data,
+        fileName: req.body.fileName || uploadedFile?.originalname || `${(req.body.title || 'design').replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now()}`,
+        mimeType: req.body.mimeType || uploadedFile?.mimetype,
+        folderType: 'CRM Files',
+      });
+      finalFileUrl = driveRes.fileUrl;
+    }
+
     const design = await Design.create({
       ...req.body,
+      fileUrl: finalFileUrl,
       projectId: req.params.projectId,
       designerId: req.user?._id,
       designerName: req.user?.name || 'Architect',
@@ -298,8 +315,51 @@ exports.getSiteVisits = async (req, res, next) => {
 
 exports.createSiteVisit = async (req, res, next) => {
   try {
+    const payload = { ...req.body };
+    if (typeof payload.gpsLocation === 'string') {
+      try { payload.gpsLocation = JSON.parse(payload.gpsLocation); } catch { /* ignore */ }
+    }
+
+    const processedPhotos = [];
+    if (Array.isArray(req.files) && req.files.length > 0) {
+      for (const file of req.files) {
+        const driveRes = await googleDriveService.uploadSourceToDrive({
+          file,
+          fileName: file.originalname,
+          mimeType: file.mimetype,
+          folderType: 'CRM Files',
+        });
+        processedPhotos.push({
+          url: driveRes.fileUrl,
+          caption: file.originalname || 'Site Visit Photo',
+          timestamp: new Date(),
+        });
+      }
+    }
+
+    let bodyPhotos = payload.sitePhotos;
+    if (typeof bodyPhotos === 'string') {
+      try { bodyPhotos = JSON.parse(bodyPhotos); } catch { bodyPhotos = []; }
+    }
+    if (Array.isArray(bodyPhotos)) {
+      for (const p of bodyPhotos) {
+        if (!p) continue;
+        if (typeof p.url === 'string' && p.url.startsWith('data:')) {
+          const driveRes = await googleDriveService.uploadSourceToDrive({
+            dataUrl: p.url,
+            fileName: `site_visit_${Date.now()}.jpg`,
+            folderType: 'CRM Files',
+          });
+          processedPhotos.push({ url: driveRes.fileUrl, caption: p.caption || '', timestamp: p.timestamp || new Date() });
+        } else {
+          processedPhotos.push(p);
+        }
+      }
+    }
+
     const visit = await SiteVisit.create({
-      ...req.body,
+      ...payload,
+      sitePhotos: processedPhotos,
       projectId: req.params.projectId,
       employeeId: req.user?._id,
       employeeName: req.user?.name || 'Site Supervisor',

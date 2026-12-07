@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { protect, checkPermission } = require('../middleware/auth');
+const { handleUpload, handleUploadFields, uploadConfig } = require('../middleware/upload');
 const projectController = require('../controllers/projectController');
 
 router.use(protect); // All project routes require auth
@@ -23,12 +24,23 @@ router.route('/:id')
 router.post('/:id/team', checkPermission('projects', 'assign'), projectController.assignTeamMember);
 router.delete('/:id/team/:userId', checkPermission('projects', 'edit'), projectController.removeTeamMember);
 
-// Project files & attachments
-router.post('/:id/files', checkPermission('projects', 'edit'), projectController.uploadProjectFile);
+// Project files & attachments (uploaded to Google Drive -> CRM Files)
+router.post(
+  '/:id/files',
+  checkPermission('projects', 'edit'),
+  handleUploadFields(
+    [
+      { name: 'files', maxCount: uploadConfig.MAX_UPLOAD_FILES },
+      { name: 'file', maxCount: 1 },
+    ],
+    uploadConfig.MAX_UPLOAD_FILES + 1
+  ),
+  projectController.uploadProjectFile
+);
 router.delete('/:id/files/:fileId', checkPermission('projects', 'delete'), projectController.deleteProjectFile);
 
-// Progress & site photos
-router.post('/:id/photos', checkPermission('projects', 'edit'), projectController.uploadProgressPhoto);
+// Progress & site photos (uploaded to Google Drive -> CRM Files)
+router.post('/:id/photos', checkPermission('projects', 'edit'), handleUpload('photo', 1), projectController.uploadProgressPhoto);
 router.get('/:id/photos', checkPermission('projects', 'view'), projectController.getProjectPhotos);
 
 // Activity timeline & attendance

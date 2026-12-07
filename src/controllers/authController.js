@@ -712,12 +712,14 @@ exports.updateProfile = async (req, res, next) => {
 
 /**
  * POST /api/auth/profile-image
- * Protected — upload currently logged in user's profile image via base64
+ * Protected — upload currently logged in user's profile image -> stored in Google Drive (Employee Documents)
  */
 exports.uploadProfileImage = async (req, res, next) => {
   try {
     const { imageBase64 } = req.body;
-    if (!imageBase64) {
+    const uploadedFile = req.file || (Array.isArray(req.files) && req.files[0]);
+
+    if (!uploadedFile && !imageBase64) {
       return res
         .status(400)
         .json({ success: false, message: "Image data is required." });
@@ -730,34 +732,59 @@ exports.uploadProfileImage = async (req, res, next) => {
         .json({ success: false, message: "User not found." });
     }
 
-    const fs = require("fs");
-    const path = require("path");
-
-    // Clean base64 data prefix
-    const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, "");
-    const imageBuffer = Buffer.from(cleanBase64, "base64");
-
-    // Create avatars directory if it doesn't exist
-    const uploadsDir = path.join(__dirname, "..", "..", "uploads");
-    const avatarsDir = path.join(uploadsDir, "avatars");
-
-    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
-    if (!fs.existsSync(avatarsDir)) fs.mkdirSync(avatarsDir);
-
+    const googleDriveService = require("../services/googleDrive.service");
     const fileName = `avatar_${user._id}_${Date.now()}.jpg`;
-    const filePath = path.join(avatarsDir, fileName);
+    const previousAvatarDriveId = googleDriveService.extractDriveFileId(user.avatar);
 
-    await fs.promises.writeFile(filePath, imageBuffer);
+    try {
+      const driveRes = await googleDriveService.uploadSourceToDrive({
+        file: uploadedFile,
+        base64: imageBase64,
+        fileName,
+        mimeType: uploadedFile?.mimetype || "image/jpeg",
+        folderType: "Employee Documents",
+      });
 
-    // Save relative path
-    user.avatar = `uploads/avatars/${fileName}`;
-    await user.save();
+      user.avatar = driveRes.fileUrl;
+      await user.save();
 
-    res.status(200).json({
-      success: true,
-      message: "Profile image updated successfully.",
-      avatar: user.avatar,
-    });
+      if (previousAvatarDriveId && previousAvatarDriveId !== driveRes.driveFileId) {
+        googleDriveService.deleteFileFromDrive(previousAvatarDriveId).catch(() => {});
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Profile image uploaded to Google Drive.",
+        avatar: user.avatar,
+        driveFileId: driveRes.driveFileId,
+      });
+    } catch (driveErr) {
+      console.error("[authController] Drive avatar upload error, using local fallback:", driveErr.message);
+      const fs = require("fs");
+      const path = require("path");
+
+      const uploadsDir = path.join(__dirname, "..", "..", "uploads");
+      const avatarsDir = path.join(uploadsDir, "avatars");
+      if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
+      if (!fs.existsSync(avatarsDir)) fs.mkdirSync(avatarsDir);
+
+      const filePath = path.join(avatarsDir, fileName);
+      if (uploadedFile?.path && fs.existsSync(uploadedFile.path)) {
+        await fs.promises.copyFile(uploadedFile.path, filePath);
+      } else {
+        const cleanBase64 = String(imageBase64 || "").replace(/^data:image\/\w+;base64,/, "");
+        await fs.promises.writeFile(filePath, Buffer.from(cleanBase64, "base64"));
+      }
+
+      user.avatar = `uploads/avatars/${fileName}`;
+      await user.save();
+
+      return res.status(200).json({
+        success: true,
+        message: "Profile image updated successfully.",
+        avatar: user.avatar,
+      });
+    }
   } catch (error) {
     next(error);
   }

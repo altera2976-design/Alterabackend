@@ -8,6 +8,19 @@ let initializedFolders = {};
 const fs = require('fs');
 const path = require('path');
 
+const PINNED_FOLDER_IDS = {
+  root: '19KR65gPhmxXN5uv-AYhoZwljcyXv44Rw',
+  Attendance: '10vaR9dY9XYrhfGoyQ0nz9QN4JrepeB7A',
+  'CRM Files': '1kEvwJ0FlB56GMvZaDCsMD224eXgU_8na',
+  CRM: '1kEvwJ0FlB56GMvZaDCsMD224eXgU_8na',
+  'Employee Documents': '1SN8qGB0v1Lpz3HiJyrl_naTTigEScSkd',
+  EmployeeDocuments: '1SN8qGB0v1Lpz3HiJyrl_naTTigEScSkd',
+  'Offer Letters': '1yoG1t6zJHn8qiCUuqSgWE4j2kigA3rKd',
+  OfferLetters: '1yoG1t6zJHn8qiCUuqSgWE4j2kigA3rKd',
+  Quotations: '13ul_HAH1cdnzol8hcChiEWZ8hqgSvK1A',
+  Tasks: '1pZ8gRW1X5J3VO5pJvK1owZ-GumoGz60B',
+};
+
 const resetDriveClient = () => {
   driveClient = null;
   activeAuthMode = 'none';
@@ -177,18 +190,18 @@ const initializeFolderStructure = async () => {
   }
 
   try {
-    // 1. Root folder
-    let rootFolderId = process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID;
+    // 1. Root folder (env override -> pinned Altera Interior CRM folder -> lookup/create)
+    let rootFolderId = process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || PINNED_FOLDER_IDS.root;
     if (!rootFolderId) {
       rootFolderId = await createDriveFolderIfNeeded('Altera Interior CRM').catch((err) => {
         console.warn('[GoogleDriveService] Unable to create root folder:', err.message);
         return null;
       });
-      if (rootFolderId) process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID = rootFolderId;
     }
+    if (rootFolderId) process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID = rootFolderId;
     initializedFolders.root = rootFolderId;
 
-    // 2. Subfolders
+    // 2. Subfolders (exact pinned folder IDs unless explicitly overridden by env)
     const folderSpecs = [
       { key: 'Tasks', envKey: 'GOOGLE_DRIVE_TASKS_FOLDER_ID', name: 'Tasks' },
       { key: 'Attendance', envKey: 'GOOGLE_DRIVE_ATTENDANCE_FOLDER_ID', name: 'Attendance' },
@@ -199,14 +212,14 @@ const initializeFolderStructure = async () => {
     ];
 
     for (const spec of folderSpecs) {
-      let subFolderId = process.env[spec.envKey];
+      let subFolderId = process.env[spec.envKey] || PINNED_FOLDER_IDS[spec.key];
       if (!subFolderId && rootFolderId) {
         subFolderId = await createDriveFolderIfNeeded(spec.name, rootFolderId).catch((err) => {
           console.warn(`[GoogleDriveService] Unable to create ${spec.name} folder:`, err.message);
           return null;
         });
-        if (subFolderId) process.env[spec.envKey] = subFolderId;
       }
+      if (subFolderId) process.env[spec.envKey] = subFolderId;
       initializedFolders[spec.key] = subFolderId;
     }
 
@@ -219,7 +232,7 @@ const initializeFolderStructure = async () => {
 };
 
 /**
- * Get folder ID by folderType string e.g. "Tasks", "Attendance"
+ * Get folder ID by folderType string e.g. "Tasks", "Attendance", "CRM Files"
  */
 const getFolderId = (folderType) => {
   const envMap = {
@@ -234,7 +247,13 @@ const getFolderId = (folderType) => {
     EmployeeDocuments: process.env.GOOGLE_DRIVE_EMPLOYEE_DOCUMENTS_FOLDER_ID,
   };
 
-  return envMap[folderType] || initializedFolders[folderType] || process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID;
+  return (
+    envMap[folderType] ||
+    initializedFolders[folderType] ||
+    PINNED_FOLDER_IDS[folderType] ||
+    process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID ||
+    PINNED_FOLDER_IDS.root
+  );
 };
 
 /**
@@ -423,12 +442,96 @@ const streamDriveFile = async (driveFileId, res) => {
   }
 };
 
+/**
+ * Extract Google Drive file ID from a proxy URL (/api/files/drive/:id) or Drive URL
+ */
+const extractDriveFileId = (value) => {
+  if (!value || typeof value !== 'string') return '';
+  const proxyMatch = value.match(/\/api\/files\/drive\/([a-zA-Z0-9_-]+)/);
+  if (proxyMatch) return proxyMatch[1];
+  const viewMatch = value.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+  if (viewMatch) return viewMatch[1];
+  const openMatch = value.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (openMatch && value.includes('drive.google.com')) return openMatch[1];
+  return '';
+};
+
+/**
+ * Upload a Multer file, Buffer, base64 string, or data: URI directly into the target Drive folder
+ */
+const uploadSourceToDrive = async ({ file, dataUrl, base64, buffer, fileName, mimeType, folderType }) => {
+  if (file) {
+    const driveRes = await uploadFileToDrive({
+      filePath: file.path,
+      buffer: file.buffer,
+      fileSize: file.size,
+      fileName: fileName || file.originalname || `file_${Date.now()}`,
+      mimeType: mimeType || file.mimetype || 'application/octet-stream',
+      folderType,
+    });
+    return {
+      ...driveRes,
+      originalName: file.originalname || driveRes.fileName,
+      fileUrl: `/api/files/drive/${driveRes.driveFileId}`,
+    };
+  }
+
+  let resolvedBuffer = buffer || null;
+  let resolvedMime = mimeType || 'application/octet-stream';
+
+  const rawText = dataUrl || base64;
+  if (!resolvedBuffer && typeof rawText === 'string' && rawText.trim()) {
+    const dataUriMatch = rawText.match(/^data:([^;]+);base64,(.+)$/s);
+    if (dataUriMatch) {
+      resolvedMime = mimeType || dataUriMatch[1] || resolvedMime;
+      resolvedBuffer = Buffer.from(dataUriMatch[2], 'base64');
+    } else {
+      const cleanB64 = rawText.replace(/^data:[^;]+;base64,/, '');
+      resolvedBuffer = Buffer.from(cleanB64, 'base64');
+    }
+  }
+
+  if (!resolvedBuffer || resolvedBuffer.length === 0) {
+    throw new Error('Empty file payload provided for Google Drive upload.');
+  }
+
+  const extFromMime =
+    resolvedMime === 'application/pdf'
+      ? '.pdf'
+      : resolvedMime === 'image/png'
+      ? '.png'
+      : resolvedMime === 'image/webp'
+      ? '.webp'
+      : resolvedMime.startsWith('image/')
+      ? '.jpg'
+      : '';
+  const finalFileName = fileName || `file_${Date.now()}${extFromMime}`;
+
+  const driveRes = await uploadFileToDrive({
+    buffer: resolvedBuffer,
+    fileSize: resolvedBuffer.length,
+    fileName: finalFileName,
+    mimeType: resolvedMime,
+    folderType,
+  });
+
+  return {
+    ...driveRes,
+    originalName: finalFileName,
+    fileUrl: `/api/files/drive/${driveRes.driveFileId}`,
+  };
+};
+
 module.exports = {
+  PINNED_FOLDER_IDS,
   getDriveClient,
   resetDriveClient,
   createDriveFolderIfNeeded,
   initializeFolderStructure,
+  getFolderId,
   uploadFileToDrive,
+  uploadSourceToDrive,
+  extractDriveFileId,
   deleteFileFromDrive,
   getDriveFileMetadata,
   streamDriveFile,

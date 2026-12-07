@@ -423,7 +423,12 @@ const deleteOfferLetter = async (req, res) => {
       annualCTC: offerLetter.annualCTC,
     };
 
+    const previousDriveFileId = offerLetter.pdfDriveFileId;
     await OfferLetter.findByIdAndDelete(req.params.id);
+
+    if (previousDriveFileId) {
+      googleDriveService.deleteFileFromDrive(previousDriveFileId).catch(() => {});
+    }
 
     // Log to central AuditLog
     try {
@@ -544,19 +549,24 @@ const sendOfferLetterEmailAction = async (req, res) => {
     const cleanCandidateName = offerLetter.candidateName.replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_');
     const pdfFilename = `Offer_Letter_${cleanCandidateName}_${offerLetter.offerLetterNumber}.pdf`;
 
-    // Upload PDF to Google Drive (Offer Letters folder)
+    // Upload PDF to Google Drive (Offer Letters folder) and remove stale draft if replaced
     if (pdfBase64) {
       try {
+        const previousDriveFileId = offerLetter.pdfDriveFileId;
         const cleanBuf = Buffer.from(pdfBase64.replace(/^data:[^;]+;base64,/, ''), 'base64');
         const driveRes = await googleDriveService.uploadFileToDrive({
           buffer: cleanBuf,
+          fileSize: cleanBuf.length,
           fileName: pdfFilename,
           mimeType: 'application/pdf',
           folderType: 'Offer Letters',
         });
+        if (previousDriveFileId && previousDriveFileId !== driveRes.driveFileId) {
+          googleDriveService.deleteFileFromDrive(previousDriveFileId).catch(() => {});
+        }
         offerLetter.pdfFileName = pdfFilename;
         offerLetter.pdfDriveFileId = driveRes.driveFileId;
-        offerLetter.pdfUrl = `/api/files/drive/${driveRes.driveFileId}`;
+        offerLetter.pdfUrl = driveRes.driveUrl || `/api/files/drive/${driveRes.driveFileId}`;
       } catch (driveErr) {
         console.error('[offerLetterController] Failed to upload PDF to Google Drive:', driveErr.message);
       }
@@ -814,6 +824,81 @@ const rejectPublicOfferLetter = async (req, res) => {
   }
 };
 
+/**
+ * POST /api/offer-letters/:id/sync-pdf
+ * Automatically uploads the exact generated Offer Letter PDF to Google Drive (Offer Letters folder)
+ */
+const syncOfferLetterPdfToDrive = async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid offer letter ID.' });
+    }
+
+    const offerLetter = await OfferLetter.findById(req.params.id);
+    if (!offerLetter) {
+      return res.status(404).json({ success: false, message: 'Offer letter not found.' });
+    }
+
+    const cleanCandidate = (offerLetter.candidateName || 'Candidate')
+      .replace(/[^a-zA-Z0-9 ]/g, '')
+      .trim()
+      .replace(/\s+/g, '_') || 'Candidate';
+    const defaultFilename = `Offer_Letter_${offerLetter.offerLetterNumber}_${cleanCandidate}.pdf`;
+
+    const uploadedFile = Array.isArray(req.files) && req.files.length > 0 ? req.files[0] : req.file;
+    let filePath = uploadedFile?.path || null;
+    let buffer = uploadedFile?.buffer || null;
+    let fileSize = uploadedFile?.size || 0;
+    const rawName = (req.body?.fileName || uploadedFile?.originalname || defaultFilename).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const filename = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+
+    if (!filePath && !buffer && req.body?.pdfBase64) {
+      const cleanB64 = String(req.body.pdfBase64).replace(/^data:[^;]+;base64,/, '');
+      buffer = Buffer.from(cleanB64, 'base64');
+      fileSize = buffer.length;
+    }
+
+    if (!filePath && (!buffer || buffer.length === 0)) {
+      return res.status(400).json({ success: false, message: 'Generated Offer Letter PDF payload is required.' });
+    }
+
+    const previousDriveFileId = offerLetter.pdfDriveFileId;
+    const driveRes = await googleDriveService.uploadFileToDrive({
+      filePath,
+      buffer,
+      fileSize,
+      fileName: filename,
+      mimeType: 'application/pdf',
+      folderType: 'Offer Letters',
+    });
+
+    if (previousDriveFileId && previousDriveFileId !== driveRes.driveFileId) {
+      googleDriveService.deleteFileFromDrive(previousDriveFileId).catch(() => {});
+    }
+
+    offerLetter.pdfFileName = driveRes.fileName || filename;
+    offerLetter.pdfDriveFileId = driveRes.driveFileId;
+    offerLetter.pdfUrl = driveRes.driveUrl || `/api/files/drive/${driveRes.driveFileId}`;
+    await offerLetter.save();
+
+    broadcastEntityChange(req, 'offer_letter', 'update', offerLetter);
+
+    return res.status(200).json({
+      success: true,
+      message: `Offer Letter PDF saved to Google Drive (${offerLetter.pdfFileName}).`,
+      pdfDriveFileId: offerLetter.pdfDriveFileId,
+      pdfUrl: offerLetter.pdfUrl,
+      offerLetter,
+    });
+  } catch (error) {
+    console.error('Error syncing offer letter PDF to Google Drive:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to sync Offer Letter PDF to Google Drive.',
+    });
+  }
+};
+
 module.exports = {
   createOfferLetter,
   getOfferLetters,
@@ -822,6 +907,7 @@ module.exports = {
   deleteOfferLetter,
   releaseOfferLetter,
   sendOfferLetterEmailAction,
+  syncOfferLetterPdfToDrive,
   revokeOfferLetter,
   getPublicOfferLetter,
   acceptPublicOfferLetter,

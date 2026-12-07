@@ -817,8 +817,79 @@ exports.updateQuotation = async (req, res, next) => {
 };
 
 /**
+ * POST /api/quotations/:id/sync-pdf
+ * Automatically uploads the exact generated Quotation PDF to Google Drive (Quotations folder)
+ */
+exports.syncQuotationPdfToDrive = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: 'Invalid quotation ID.' });
+    }
+
+    const quotation = await Quotation.findById(id);
+    if (!quotation) {
+      return res.status(404).json({ success: false, message: 'Quotation not found.' });
+    }
+
+    const cleanClient = (quotation.client?.name || 'Client')
+      .replace(/[^a-zA-Z0-9 ]/g, '')
+      .trim()
+      .replace(/\s+/g, '_') || 'Client';
+    const revSuffix = quotation.revision ? `_Rev${quotation.revision}` : '';
+    const defaultFilename = `Quotation_${quotation.quotationNumber}${revSuffix}_${cleanClient}.pdf`;
+
+    const uploadedFile = Array.isArray(req.files) && req.files.length > 0 ? req.files[0] : req.file;
+    let filePath = uploadedFile?.path || null;
+    let buffer = uploadedFile?.buffer || null;
+    let fileSize = uploadedFile?.size || 0;
+    const filename = (req.body?.fileName || uploadedFile?.originalname || defaultFilename).replace(/[^a-zA-Z0-9._-]/g, '_');
+
+    if (!filePath && !buffer && req.body?.pdfBase64) {
+      const cleanB64 = String(req.body.pdfBase64).replace(/^data:[^;]+;base64,/, '');
+      buffer = Buffer.from(cleanB64, 'base64');
+      fileSize = buffer.length;
+    }
+
+    if (!filePath && (!buffer || buffer.length === 0)) {
+      return res.status(400).json({ success: false, message: 'Generated PDF payload is required.' });
+    }
+
+    // Replace previous draft PDF on Drive if re-saving the same quotation revision
+    const previousDriveFileId = quotation.pdfDriveFileId;
+
+    const driveRes = await googleDriveService.uploadFileToDrive({
+      filePath,
+      buffer,
+      fileSize,
+      fileName: filename.endsWith('.pdf') ? filename : `${filename}.pdf`,
+      mimeType: 'application/pdf',
+      folderType: 'Quotations',
+    });
+
+    if (previousDriveFileId && previousDriveFileId !== driveRes.driveFileId) {
+      googleDriveService.deleteFileFromDrive(previousDriveFileId).catch(() => {});
+    }
+
+    quotation.pdfDriveFileId = driveRes.driveFileId;
+    quotation.pdfUrl = driveRes.driveUrl || `/api/files/drive/${driveRes.driveFileId}`;
+    await quotation.save();
+
+    res.status(200).json({
+      success: true,
+      message: `Quotation PDF saved to Google Drive (${driveRes.fileName}).`,
+      pdfDriveFileId: quotation.pdfDriveFileId,
+      pdfUrl: quotation.pdfUrl,
+      quotation,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * POST /api/quotations/:id/send
- * Dispatch official PDF proposal to client email
+ * Dispatch official PDF proposal to client email & ensure PDF is stored on Google Drive
  */
 exports.sendQuotation = async (req, res, next) => {
   try {
@@ -845,7 +916,31 @@ exports.sendQuotation = async (req, res, next) => {
 
     const appUrl = process.env.CLIENT_URL || process.env.APP_URL || 'http://localhost:5001';
     const publicUrl = `${appUrl}/api/quotations/public/${quotation.publicToken}`;
-    const filename = `Quotation_${quotation.quotationNumber}_${(quotation.client?.name || 'Client').replace(/\s+/g, '_')}.pdf`;
+    const revSuffix = quotation.revision ? `_Rev${quotation.revision}` : '';
+    const filename = `Quotation_${quotation.quotationNumber}${revSuffix}_${(quotation.client?.name || 'Client').replace(/[^a-zA-Z0-9 ]/g, '').trim().replace(/\s+/g, '_') || 'Client'}.pdf`;
+
+    // Sync real PDF binary to Google Drive if not yet synced
+    try {
+      const cleanB64 = String(pdfBase64).replace(/^data:[^;]+;base64,/, '');
+      const pdfBuf = Buffer.from(cleanB64, 'base64');
+      if (pdfBuf.slice(0, 5).toString('utf8') === '%PDF-') {
+        const prevId = quotation.pdfDriveFileId;
+        const driveRes = await googleDriveService.uploadFileToDrive({
+          buffer: pdfBuf,
+          fileSize: pdfBuf.length,
+          fileName: filename,
+          mimeType: 'application/pdf',
+          folderType: 'Quotations',
+        });
+        if (prevId && prevId !== driveRes.driveFileId) {
+          googleDriveService.deleteFileFromDrive(prevId).catch(() => {});
+        }
+        quotation.pdfDriveFileId = driveRes.driveFileId;
+        quotation.pdfUrl = driveRes.driveUrl || `/api/files/drive/${driveRes.driveFileId}`;
+      }
+    } catch (driveSyncErr) {
+      console.warn('[QuotationController] Optional Drive sync during sendQuotation warning:', driveSyncErr.message);
+    }
 
     const emailResult = await sendQuotationEmail({
       to: targetEmail,
@@ -1116,6 +1211,16 @@ exports.deleteQuotation = async (req, res, next) => {
     }
 
     await Quotation.findByIdAndDelete(id);
+
+    if (quotation.pdfDriveFileId) {
+      googleDriveService.deleteFileFromDrive(quotation.pdfDriveFileId).catch(() => {});
+    }
+    if (Array.isArray(quotation.attachments)) {
+      for (const att of quotation.attachments) {
+        const dId = att.driveFileId || googleDriveService.extractDriveFileId(att.fileUrl || att.driveUrl);
+        if (dId) googleDriveService.deleteFileFromDrive(dId).catch(() => {});
+      }
+    }
 
     res.status(200).json({
       success: true,
