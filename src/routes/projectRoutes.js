@@ -6,10 +6,21 @@ const projectController = require('../controllers/projectController');
 
 router.use(protect); // All project routes require auth
 
-// Projects list & create (supports optional cover image upload -> Google Drive CRM Files)
+// Projects list & create (supports optional cover image + multiple project images -> Google Drive CRM Files)
 router.route('/')
   .get(projectController.getProjects)
-  .post(checkPermission('projects', 'create'), handleUpload('image', 1), projectController.createProject);
+  .post(
+    checkPermission('projects', 'create'),
+    handleUploadFields(
+      [
+        { name: 'image', maxCount: 1 },
+        { name: 'photos', maxCount: 10 },
+        { name: 'images', maxCount: 10 },
+      ],
+      15
+    ),
+    projectController.createProject
+  );
 
 // Convert Quotation to Project
 router.post('/convert-quotation/:quotationId', checkPermission('projects', 'create'), projectController.convertQuotationToProject);
@@ -40,8 +51,20 @@ router.post(
 router.delete('/:id/files/:fileId', checkPermission('projects', 'delete'), projectController.deleteProjectFile);
 
 // Progress & site photos (uploaded to Google Drive -> CRM Files)
-router.post('/:id/photos', checkPermission('projects', 'edit'), handleUpload('photo', 1), projectController.uploadProgressPhoto);
+router.post(
+  '/:id/photos',
+  checkPermission('projects', 'edit'),
+  handleUploadFields(
+    [
+      { name: 'photo', maxCount: 1 },
+      { name: 'photos', maxCount: 10 },
+    ],
+    10
+  ),
+  projectController.uploadProgressPhoto
+);
 router.get('/:id/photos', checkPermission('projects', 'view'), projectController.getProjectPhotos);
+router.delete('/:id/photos/:photoId', checkPermission('projects', 'edit'), projectController.deleteProjectPhoto);
 
 // Activity timeline & attendance
 router.get('/:id/timeline', checkPermission('projects', 'view'), projectController.getProjectTimeline);

@@ -84,6 +84,38 @@ const TransactionSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    projectId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Project',
+      index: true,
+    },
+    projectName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    advanceCategory: {
+      type: String,
+      enum: ['EMPLOYEE', 'CLIENT', ''],
+      default: '',
+      index: true,
+    },
+    agreedAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    partialPayments: [
+      {
+        amount: { type: Number, required: true, min: 0 },
+        paymentMethod: { type: String, default: 'UPI' },
+        referenceId: { type: String, default: '' },
+        paymentDate: { type: Date, default: Date.now },
+        remarks: { type: String, default: '' },
+        recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        recordedByName: { type: String, default: '' },
+      },
+    ],
     quotationId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Quotation',
@@ -128,7 +160,7 @@ const TransactionSchema = new mongoose.Schema(
         'CASH', 'Cash', 'cash', 'Petty Cash',
         'BANK_TRANSFER', 'Bank Transfer', 'bank_transfer', 'Bank_Transfer', 'BANK TRANSFER', 'NEFT', 'RTGS', 'IMPS',
         'CHEQUE', 'Cheque', 'cheque',
-        'ONLINE', 'Online', 'online', 'Net Banking', 'NET_BANKING',
+        'ONLINE', 'Online', 'online', 'ONLINE_PAYMENT', 'Net Banking', 'NET_BANKING',
         'CARD', 'Card', 'card', 'Company Card', 'Credit Card', 'Debit Card',
         'RAZORPAY', 'Razorpay', 'razorpay',
         'OTHER', 'Other', 'other',
@@ -149,9 +181,9 @@ const TransactionSchema = new mongoose.Schema(
     status: {
       type: String,
       enum: [
-        'Pending', 'Completed', 'Failed', 'Cancelled', 'Refunded',
-        'PENDING', 'COMPLETED', 'FAILED', 'CANCELLED', 'REFUNDED',
-        'pending', 'completed', 'failed', 'cancelled', 'refunded',
+        'Pending', 'Completed', 'Partially Paid', 'Failed', 'Cancelled', 'Refunded',
+        'PENDING', 'COMPLETED', 'PARTIALLY_PAID', 'FAILED', 'CANCELLED', 'REFUNDED',
+        'pending', 'completed', 'partially_paid', 'failed', 'cancelled', 'refunded',
         'PAID', 'paid', 'Success', 'SUCCESS', 'success',
       ],
       default: 'Completed',
@@ -248,7 +280,7 @@ TransactionSchema.pre('validate', function (next) {
   if (this.paymentMethod && typeof this.paymentMethod === 'string') {
     const raw = this.paymentMethod.trim();
     const upper = raw.toUpperCase().replace(/[\s\-_]+/g, '');
-    if (upper === 'ONLINE' || upper === 'NETBANKING' || upper === 'NETBANK' || upper === 'INTERNETBANKING') {
+    if (upper === 'ONLINE' || upper === 'ONLINEPAYMENT' || upper === 'NETBANKING' || upper === 'NETBANK' || upper === 'INTERNETBANKING') {
       this.paymentMethod = 'ONLINE';
     } else if (upper === 'UPI') {
       this.paymentMethod = 'UPI';
@@ -268,7 +300,7 @@ TransactionSchema.pre('validate', function (next) {
         'CASH', 'Cash', 'cash', 'Petty Cash',
         'BANK_TRANSFER', 'Bank Transfer', 'bank_transfer', 'Bank_Transfer', 'BANK TRANSFER', 'NEFT', 'RTGS', 'IMPS',
         'CHEQUE', 'Cheque', 'cheque',
-        'ONLINE', 'Online', 'online', 'Net Banking', 'NET_BANKING',
+        'ONLINE', 'Online', 'online', 'ONLINE_PAYMENT', 'Net Banking', 'NET_BANKING',
         'CARD', 'Card', 'card', 'Company Card', 'Credit Card', 'Debit Card',
         'RAZORPAY', 'Razorpay', 'razorpay',
         'OTHER', 'Other', 'other',
@@ -284,6 +316,8 @@ TransactionSchema.pre('validate', function (next) {
     const s = this.status.trim().toUpperCase();
     if (['COMPLETED', 'PAID', 'SUCCESS', 'SUCCESSFUL'].includes(s)) {
       this.status = 'Completed';
+    } else if (['PARTIALLY_PAID', 'PARTIALLYPAID', 'PARTIAL'].includes(s)) {
+      this.status = 'Partially Paid';
     } else if (['PENDING', 'UNPAID', 'PROCESSING', 'INITIATED'].includes(s)) {
       this.status = 'Pending';
     } else if (['FAILED', 'FAILURE', 'DECLINED', 'REJECTED'].includes(s)) {
@@ -303,6 +337,20 @@ TransactionSchema.pre('validate', function (next) {
 
   // Advance Payment recovery ledger normalization
   if (this.transactionType === 'Advance Payment') {
+    if (this.advanceCategory === 'CLIENT') {
+      const agreed = Math.max(0, Number(this.agreedAmount) || 0);
+      const paid = Math.max(0, Number(this.amount) || 0);
+      if (agreed > 0) {
+        this.remainingBalance = Math.max(0, agreed - paid);
+        if (this.status !== 'Refunded' && this.status !== 'Cancelled' && this.status !== 'Failed') {
+          this.status = this.remainingBalance <= 0 ? 'Completed' : 'Partially Paid';
+        }
+      }
+      this.advanceRecoveryType = null;
+      this.recoveryMode = 'NONE';
+      this.recoveryStatus = 'NONE';
+      return next();
+    }
     const rawType = String(this.advanceRecoveryType || '').toUpperCase().trim();
     if (rawType === 'NON_RECOVERABLE' || rawType === 'NON-RECOVERABLE') {
       this.advanceRecoveryType = 'NON_RECOVERABLE';

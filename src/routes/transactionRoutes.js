@@ -10,6 +10,9 @@ router.use(protect);
 router.get('/my-advances', transactionController.getMyAdvances);
 router.get('/employee-advance-summary/:employeeId', transactionController.getEmployeeAdvanceSummaryHandler);
 router.post('/employee-advance', authorize('ADMIN', 'SUPER_ADMIN'), transactionController.createEmployeeAdvance);
+router.get('/client-advances', authorize('ADMIN', 'SUPER_ADMIN'), transactionController.getClientAdvances);
+router.post('/client-advance', authorize('ADMIN', 'SUPER_ADMIN'), transactionController.createClientAdvance);
+router.post('/:id/partial-payment', authorize('ADMIN', 'SUPER_ADMIN'), transactionController.recordPartialPayment);
 
 // Summary & Export endpoints
 router.get('/summary', checkPermission('transactions', 'view'), transactionController.getTransactionSummary);

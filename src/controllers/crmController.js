@@ -90,20 +90,59 @@ function parseLeadBody(req) {
 
 exports.getLeads = async (req, res, next) => {
   try {
-    const { status, source, search } = req.query;
+    const { status, source, search, page, limit } = req.query;
     const filter = {};
-    if (status && status !== 'All') filter.status = status;
-    if (source && source !== 'All') filter.leadSource = source;
+    if (status && status !== 'All' && status !== 'ALL') filter.status = status;
+    if (source && source !== 'All' && source !== 'ALL') filter.leadSource = source;
     if (search) {
       filter.$or = [
         { name: { $regex: search, $options: 'i' } },
         { phone: { $regex: search, $options: 'i' } },
         { leadNumber: { $regex: search, $options: 'i' } },
         { location: { $regex: search, $options: 'i' } },
+        { remarks: { $regex: search, $options: 'i' } },
       ];
     }
-    const leads = await Lead.find(filter).sort({ createdAt: -1 });
-    res.status(200).json({ success: true, count: leads.length, data: leads });
+
+    const totalFiltered = await Lead.countDocuments(filter);
+    let query = Lead.find(filter).sort({ createdAt: -1 });
+
+    const pageNum = parseInt(page, 10);
+    const limitNum = parseInt(limit, 10);
+    if (!isNaN(pageNum) && !isNaN(limitNum) && limitNum > 0) {
+      query = query.skip((Math.max(1, pageNum) - 1) * limitNum).limit(limitNum);
+    }
+
+    const leads = await query;
+
+    // Overall status counts (unfiltered by status so dashboard chips always reflect true totals)
+    const statusAgg = await Lead.aggregate([
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]);
+    const countsMap = {};
+    let totalAll = 0;
+    for (const row of statusAgg) {
+      countsMap[row._id] = row.count;
+      totalAll += row.count;
+    }
+
+    res.status(200).json({
+      success: true,
+      count: leads.length,
+      total: totalFiltered,
+      page: !isNaN(pageNum) && pageNum > 0 ? pageNum : 1,
+      totalPages: !isNaN(limitNum) && limitNum > 0 ? Math.max(1, Math.ceil(totalFiltered / limitNum)) : 1,
+      counts: {
+        total: totalAll,
+        CALL_DONE: countsMap.CALL_DONE || 0,
+        FOLLOW_UP: countsMap.FOLLOW_UP || 0,
+        CLIENT_CLOSED: (countsMap.CLIENT_CLOSED || 0) + (countsMap.Converted || 0),
+        PENDING: (countsMap.PENDING || 0) + (countsMap['New Lead'] || 0),
+        REJECTED: (countsMap.REJECTED || 0) + (countsMap.Lost || 0),
+        raw: countsMap,
+      },
+      data: leads,
+    });
   } catch (error) {
     next(error);
   }
@@ -212,15 +251,49 @@ exports.updateLead = async (req, res, next) => {
     const parsedBody = parseLeadBody(req);
     delete parsedBody.data;
 
+    const actorId = req.user?._id;
+    const actorName = req.user?.name || 'Admin';
+    const actorEmpId = req.user?.employeeId || '';
+
+    const incomingRemark =
+      parsedBody.remarks !== undefined
+        ? String(parsedBody.remarks).trim()
+        : parsedBody.stageNote !== undefined
+          ? String(parsedBody.stageNote).trim()
+          : undefined;
+
     if (parsedBody.status && parsedBody.status !== lead.status) {
       lead.stageHistory.push({
+        previousStage: lead.status || '',
         stage: parsedBody.status,
-        note: parsedBody.stageNote || `Stage progressed to ${parsedBody.status}`,
+        updatedAt: new Date(),
+        updatedBy: actorId,
+        updatedByName: actorName,
+        updatedByEmployeeId: actorEmpId,
+        note: incomingRemark || `Status changed from ${lead.status} to ${parsedBody.status}`,
+      });
+    }
+
+    if (incomingRemark !== undefined && incomingRemark !== '') {
+      lead.remarks = incomingRemark;
+      lead.notes = incomingRemark;
+      lead.remarksHistory.push({
+        text: incomingRemark,
+        addedBy: actorId,
+        addedByName: actorName,
+        addedByEmployeeId: actorEmpId,
+        createdAt: new Date(),
       });
     }
 
     const newlyUploaded = await persistCrmLeadFiles(req, req.user?._id);
-    const { attachments: _ignored, ...restFields } = parsedBody;
+    const {
+      attachments: _ignored,
+      stageHistory: _ignoredStageHistory,
+      remarksHistory: _ignoredRemarksHistory,
+      stageNote: _ignoredStageNote,
+      ...restFields
+    } = parsedBody;
     Object.assign(lead, restFields);
     if (newlyUploaded.length > 0) {
       lead.attachments.push(...newlyUploaded);
@@ -234,6 +307,29 @@ exports.updateLead = async (req, res, next) => {
     }
 
     res.status(200).json({ success: true, data: lead });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.getLeadHistory = async (req, res, next) => {
+  try {
+    const lead = await Lead.findById(req.params.id).select(
+      'leadNumber name status remarks notes stageHistory remarksHistory'
+    );
+    if (!lead) return res.status(404).json({ success: false, message: 'Lead not found' });
+    res.status(200).json({
+      success: true,
+      data: {
+        _id: lead._id,
+        leadNumber: lead.leadNumber,
+        name: lead.name,
+        status: lead.status,
+        remarks: lead.remarks || lead.notes || '',
+        stageHistory: [...(lead.stageHistory || [])].reverse(),
+        remarksHistory: [...(lead.remarksHistory || [])].reverse(),
+      },
+    });
   } catch (error) {
     next(error);
   }

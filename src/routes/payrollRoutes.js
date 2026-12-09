@@ -27,4 +27,10 @@ router.post('/send-payslip', protect, authorize('ADMIN'), checkPermission('payro
 router.get('/config', protect, checkPermission('payroll', 'view'), payrollController.getPayrollConfigHandler);
 router.put('/config', protect, authorize('ADMIN'), checkPermission('payroll', 'edit'), payrollController.updatePayrollConfigHandler);
 
+// ── OVERTIME MANAGEMENT & APPROVAL ──────────────────────────────────────────
+router.get('/overtime', protect, payrollController.getOvertimeRecords);
+router.post('/overtime', protect, payrollController.submitOvertimeRequest);
+router.post('/overtime/sync-attendance', protect, authorize('ADMIN'), payrollController.syncOvertimeFromAttendance);
+router.patch('/overtime/:id/review', protect, authorize('ADMIN'), payrollController.reviewOvertimeRequest);
+
 module.exports = router;

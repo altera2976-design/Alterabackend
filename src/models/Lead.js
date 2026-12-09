@@ -75,14 +75,36 @@ const LeadSchema = new mongoose.Schema(
         'Approved',
         'Converted',
         'Lost',
+        'CALL_DONE',
+        'FOLLOW_UP',
+        'CLIENT_CLOSED',
+        'PENDING',
+        'REJECTED',
       ],
-      default: 'New Lead',
+      default: 'PENDING',
     },
     stageHistory: [
       {
+        previousStage: { type: String, default: '' },
         stage: String,
         updatedAt: { type: Date, default: Date.now },
+        updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        updatedByName: { type: String, default: '' },
+        updatedByEmployeeId: { type: String, default: '' },
         note: String,
+      },
+    ],
+    remarks: {
+      type: String,
+      default: '',
+    },
+    remarksHistory: [
+      {
+        text: { type: String, required: true },
+        addedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        addedByName: { type: String, default: '' },
+        addedByEmployeeId: { type: String, default: '' },
+        createdAt: { type: Date, default: Date.now },
       },
     ],
     notes: {

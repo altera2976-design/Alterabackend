@@ -1644,9 +1644,15 @@ exports.markManualAttendance = async (req, res, next) => {
       totalHours: rawTotalHours,
       otHours: rawOtHours,
       remarks: rawRemarks,
+      workMode: rawWorkMode,
+      workLocation: rawWorkLocation,
       sourceChannel,
       allowUpdate,
     } = req.body;
+    const cleanWorkMode = ['ON-SITE', 'REMOTE', 'OFFICE'].includes(String(rawWorkMode || '').toUpperCase())
+      ? String(rawWorkMode).toUpperCase()
+      : 'ON-SITE';
+    const cleanWorkLocation = String(rawWorkLocation || '').trim().slice(0, 200);
 
     if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
       return res.status(400).json({
@@ -1776,6 +1782,14 @@ exports.markManualAttendance = async (req, res, next) => {
       existing.checkOutTime = parsedOut;
       existing.totalHours = computedHours;
       existing.otHours = otVal;
+      existing.workMode = cleanWorkMode;
+      if (cleanWorkLocation) existing.workLocation = cleanWorkLocation;
+      if (!existing.checkInLocation?.address) {
+        existing.checkInLocation = {
+          ...(existing.checkInLocation || {}),
+          address: cleanWorkLocation || cleanWorkMode,
+        };
+      }
       existing.isManual = true;
       existing.attendanceSource = sourceMeta.attendanceSource;
       existing.sourceLabel = sourceMeta.sourceLabel;
@@ -1838,6 +1852,11 @@ exports.markManualAttendance = async (req, res, next) => {
         verificationStatus: "VERIFIED",
         geofenceStatus: "DISABLED",
         livenessStatus: "NOT_AVAILABLE",
+        workMode: cleanWorkMode,
+        workLocation: cleanWorkLocation || cleanWorkMode,
+        checkInLocation: {
+          address: cleanWorkLocation || cleanWorkMode,
+        },
         reviewNotes: cleanRemarks,
         isManual: true,
         attendanceSource: sourceMeta.attendanceSource,

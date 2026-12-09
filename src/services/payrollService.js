@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const Setting = require('../models/Setting');
 const Attendance = require('../models/Attendance');
 const LeaveRequest = require('../models/LeaveRequest');
+const Overtime = require('../models/Overtime');
 const Transaction = require('../models/Transaction');
 const User = require('../models/User');
 
@@ -520,6 +521,16 @@ async function calculateEmployeePayroll(emp, month, configOverride = null, exist
     userId: emp._id,
     date: { $gte: startDate, $lte: endDate },
     isDeleted: { $ne: true },
+    $or: [
+      { verificationStatus: 'VERIFIED' },
+      { isManual: true },
+    ],
+  }).lean();
+
+  const approvedOvertimes = await Overtime.find({
+    userId: emp._id,
+    date: { $gte: startDate, $lte: endDate },
+    status: 'APPROVED',
   }).lean();
 
   const approvedLeaves = await LeaveRequest.find({
@@ -627,17 +638,39 @@ async function calculateEmployeePayroll(emp, month, configOverride = null, exist
 
   // ── Per-Day Salary & Attendance Deductions ─────────────────────────────────
   const baseMonthlyPay = basic + hra + allowances;
+  const configuredWorkingDays = Number(struct.monthlyWorkingDays) || 0;
   const divisor =
-    config.calculationMethod === 'WORKING_DAYS'
-      ? calendar.workingDays
-      : calendar.totalCalendarDays;
+    configuredWorkingDays > 0
+      ? configuredWorkingDays
+      : config.calculationMethod === 'WORKING_DAYS'
+        ? calendar.workingDays
+        : calendar.totalCalendarDays;
   const perDaySalary = divisor > 0 ? baseMonthlyPay / divisor : 0;
+  const hourlySalary = standardWorkingHours > 0 ? perDaySalary / standardWorkingHours : 0;
 
   const unpaidLeaveDeduction = Math.round(unpaidLeave * perDaySalary);
   const halfDayDeduction = Math.round(halfDays * (config.halfDaySalaryRatio || 0.5) * perDaySalary);
 
-  // ── Overtime Earnings ─────────────────────────────────────────────────────
-  const overtimeAmount = Math.round(totalOvertimeHours * overtimeRate);
+  // ── Overtime Earnings (Prefer Approved Overtime Records; avoid double counting) ───
+  let effectiveOvertimeHours = totalOvertimeHours;
+  let overtimeAmount = 0;
+  if (approvedOvertimes.length > 0) {
+    effectiveOvertimeHours = approvedOvertimes.reduce((s, o) => s + Number(o.hours || 0), 0);
+    overtimeAmount = Math.round(
+      approvedOvertimes.reduce((s, o) => {
+        const amt = Number(o.amount || 0);
+        if (amt > 0) return s + amt;
+        const rate = Number(o.hourlyRate || hourlySalary);
+        const mult = Number(o.multiplier || struct.overtimeMultiplier || 1.5);
+        return s + Number(o.hours || 0) * rate * mult;
+      }, 0)
+    );
+  } else if (struct.overtimeEligible !== false && totalOvertimeHours > 0) {
+    const mult = Number(struct.overtimeMultiplier || 1.5);
+    const rate = hourlySalary > 0 ? hourlySalary * mult : overtimeRate;
+    overtimeAmount = Math.round(totalOvertimeHours * rate);
+  }
+  totalOvertimeHours = Math.round(effectiveOvertimeHours * 10) / 10;
 
   // ── Gross Salary ──────────────────────────────────────────────────────────
   const grossSalary = Math.max(

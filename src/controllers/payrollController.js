@@ -743,6 +743,21 @@ exports.updateEmployeeSalaryStructure = async (req, res, next) => {
     const totalDeductions = pfDeduction + esiDeduction + profTax + tds + advance + otherDeductions;
     const netSalary = Math.max(0, grossEarnings - totalDeductions);
 
+    const monthlyWorkingDays = Math.max(1, Number(updatedStruct.monthlyWorkingDays || 30));
+    const workingHoursPerDay = Math.max(1, Number(req.body.workingHours || employee.workingHours || 8));
+    if (req.body.workingHours !== undefined) employee.workingHours = workingHoursPerDay;
+    const overtimeMultiplier = [1, 1.5, 2].includes(Number(updatedStruct.overtimeMultiplier))
+      ? Number(updatedStruct.overtimeMultiplier)
+      : 1.5;
+    const baseMonthly =
+      salary !== undefined && (!salaryStructure || Object.keys(salaryStructure).length === 0)
+        ? Number(salary)
+        : netSalary > 0
+          ? netSalary
+          : Number(employee.salary || 0);
+    const computedDailyRate = Math.round((baseMonthly / monthlyWorkingDays) * 100) / 100;
+    const computedHourlyRate = Math.round((computedDailyRate / workingHoursPerDay) * 100) / 100;
+
     // If salary was explicitly passed and no detailed structure given, respect it; otherwise use calculated netSalary
     if (salary !== undefined && (!salaryStructure || Object.keys(salaryStructure).length === 0)) {
       employee.salary = Number(salary);
@@ -750,12 +765,21 @@ exports.updateEmployeeSalaryStructure = async (req, res, next) => {
       employee.salary = netSalary;
     }
 
+    const effDate = updatedStruct.effectiveDate ? new Date(updatedStruct.effectiveDate) : new Date();
+
     employee.salaryStructure = {
       basic,
       hra,
       allowances,
       bonus,
-      overtimeRate,
+      overtimeRate: Number(updatedStruct.overtimeRate || Math.round(computedHourlyRate * overtimeMultiplier) || 200),
+      monthlyWorkingDays,
+      dailyRate: computedDailyRate,
+      hourlyRate: computedHourlyRate,
+      shiftStartTime: String(updatedStruct.shiftStartTime || '09:00'),
+      shiftEndTime: String(updatedStruct.shiftEndTime || '18:00'),
+      overtimeEligible: updatedStruct.overtimeEligible !== false,
+      overtimeMultiplier,
       otherEarnings,
       pfDeduction,
       esiDeduction,
@@ -763,8 +787,22 @@ exports.updateEmployeeSalaryStructure = async (req, res, next) => {
       tds,
       advance,
       otherDeductions,
-      effectiveDate: updatedStruct.effectiveDate ? new Date(updatedStruct.effectiveDate) : new Date(),
+      effectiveDate: effDate,
     };
+    if (!Array.isArray(employee.salaryHistory)) employee.salaryHistory = [];
+    employee.salaryHistory.push({
+      salary: employee.salary,
+      salaryType: employee.salaryType || 'MONTHLY',
+      monthlyWorkingDays,
+      dailyRate: computedDailyRate,
+      hourlyRate: computedHourlyRate,
+      overtimeMultiplier,
+      effectiveDate: effDate,
+      updatedBy: req.user?._id,
+      updatedByName: req.user?.name || 'Admin',
+      updatedAt: new Date(),
+      notes: String(req.body.notes || 'Salary structure updated'),
+    });
     employee.salaryStatus = 'ACTIVE';
 
     await employee.save();
@@ -1132,6 +1170,202 @@ exports.deletePayrollRecord = async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: `Payroll record for ${employeeName} (${payroll.month}) ${isReversal ? 'reversed and deleted' : 'deleted'} successfully.`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ── OVERTIME MANAGEMENT & APPROVAL ──────────────────────────────────────────
+
+exports.getOvertimeRecords = async (req, res, next) => {
+  try {
+    const Overtime = require('../models/Overtime');
+    const { month, status, userId } = req.query;
+    const isAdminUser = ['ADMIN', 'SUPER_ADMIN'].includes((req.user?.role || '').toUpperCase()) || req.user?.employeeId === 'EMP001';
+    const filter = {};
+
+    if (!isAdminUser) {
+      filter.userId = req.user._id;
+    } else if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+      filter.userId = userId;
+    }
+    if (status && status !== 'ALL') {
+      filter.status = String(status).toUpperCase();
+    }
+    if (month && /^\d{4}-\d{2}$/.test(month)) {
+      filter.date = { $gte: `${month}-01`, $lte: `${month}-31` };
+    }
+
+    const records = await Overtime.find(filter)
+      .populate('userId', 'name employeeId salary workingHours salaryStructure')
+      .sort({ date: -1, createdAt: -1 });
+
+    res.status(200).json({ success: true, count: records.length, data: records });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.submitOvertimeRequest = async (req, res, next) => {
+  try {
+    const Overtime = require('../models/Overtime');
+    const isAdminUser = ['ADMIN', 'SUPER_ADMIN'].includes((req.user?.role || '').toUpperCase()) || req.user?.employeeId === 'EMP001';
+    const targetUserId = isAdminUser && req.body.userId && mongoose.Types.ObjectId.isValid(req.body.userId)
+      ? req.body.userId
+      : req.user._id;
+
+    const { date, hours, multiplier, reason, autoApprove } = req.body;
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+      return res.status(400).json({ success: false, message: 'Valid date (YYYY-MM-DD) is required.' });
+    }
+    const otHours = Number(hours);
+    if (!hours || isNaN(otHours) || otHours <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid overtime hours (> 0) required.' });
+    }
+
+    const existing = await Overtime.findOne({ userId: targetUserId, date: String(date) });
+    if (existing) {
+      return res.status(409).json({
+        success: false,
+        message: `Duplicate overtime claim prevented for ${date} (current status: ${existing.status}).`,
+      });
+    }
+
+    const emp = await User.findById(targetUserId).select('name employeeId salary workingHours salaryStructure').lean();
+    if (!emp) return res.status(404).json({ success: false, message: 'Employee not found.' });
+
+    const struct = emp.salaryStructure || {};
+    const workingDays = Number(struct.monthlyWorkingDays || 30);
+    const dailyHours = Number(emp.workingHours || 8);
+    const hourlyRate = Number(struct.hourlyRate) > 0
+      ? Number(struct.hourlyRate)
+      : Math.round(((Number(emp.salary || 0) / workingDays) / dailyHours) * 100) / 100;
+    const mult = [1, 1.5, 2].includes(Number(multiplier))
+      ? Number(multiplier)
+      : Number(struct.overtimeMultiplier || 1.5);
+    const amount = Math.round(otHours * hourlyRate * mult);
+
+    const shouldApprove = isAdminUser && autoApprove !== false;
+    const doc = await Overtime.create({
+      userId: emp._id,
+      employeeName: emp.name,
+      employeeIdCode: emp.employeeId || '',
+      date: String(date),
+      shiftEndTime: struct.shiftEndTime || '18:00',
+      hours: Math.round(otHours * 10) / 10,
+      hourlyRate,
+      multiplier: mult,
+      amount,
+      status: shouldApprove ? 'APPROVED' : 'PENDING',
+      reason: String(reason || '').trim(),
+      isManualAdjustment: isAdminUser,
+      ...(shouldApprove ? { approvedBy: req.user._id, approvedByName: req.user.name, approvedAt: new Date() } : {}),
+    });
+
+    res.status(201).json({ success: true, message: 'Overtime record saved.', data: doc });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.reviewOvertimeRequest = async (req, res, next) => {
+  try {
+    const Overtime = require('../models/Overtime');
+    const doc = await Overtime.findById(req.params.id);
+    if (!doc) return res.status(404).json({ success: false, message: 'Overtime record not found.' });
+
+    const { status, hours, multiplier, rejectionReason } = req.body;
+    if (hours !== undefined && !isNaN(Number(hours)) && Number(hours) >= 0) {
+      doc.hours = Math.round(Number(hours) * 10) / 10;
+    }
+    if (multiplier !== undefined && [1, 1.5, 2].includes(Number(multiplier))) {
+      doc.multiplier = Number(multiplier);
+    }
+    doc.amount = Math.round(doc.hours * (doc.hourlyRate || 0) * (doc.multiplier || 1.5));
+
+    if (status && ['APPROVED', 'REJECTED', 'PENDING'].includes(String(status).toUpperCase())) {
+      doc.status = String(status).toUpperCase();
+      if (doc.status === 'APPROVED') {
+        doc.approvedBy = req.user._id;
+        doc.approvedByName = req.user.name;
+        doc.approvedAt = new Date();
+      } else if (doc.status === 'REJECTED') {
+        doc.rejectionReason = String(rejectionReason || '').trim();
+      }
+    }
+
+    await doc.save();
+    res.status(200).json({ success: true, message: `Overtime marked ${doc.status}.`, data: doc });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.syncOvertimeFromAttendance = async (req, res, next) => {
+  try {
+    const Attendance = require('../models/Attendance');
+    const Overtime = require('../models/Overtime');
+    const { month } = req.body;
+    const targetMonth = month && /^\d{4}-\d{2}$/.test(month)
+      ? month
+      : `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+
+    const attendances = await Attendance.find({
+      date: { $gte: `${targetMonth}-01`, $lte: `${targetMonth}-31` },
+      isDeleted: { $ne: true },
+      checkOutTime: { $ne: null },
+      $or: [{ verificationStatus: 'VERIFIED' }, { isManual: true }],
+    }).populate('userId', 'name employeeId salary workingHours salaryStructure').lean();
+
+    let createdCount = 0;
+    for (const att of attendances) {
+      const emp = att.userId;
+      if (!emp || !emp._id) continue;
+      const struct = emp.salaryStructure || {};
+      if (struct.overtimeEligible === false) continue;
+
+      const shiftEndStr = struct.shiftEndTime || '18:00';
+      const [eh, em] = shiftEndStr.split(':').map((n) => parseInt(n, 10) || 0);
+      const shiftEndDt = new Date(`${att.date}T${String(eh).padStart(2, '0')}:${String(em).padStart(2, '0')}:00`);
+      const checkOutDt = new Date(att.checkOutTime);
+      if (isNaN(shiftEndDt.getTime()) || isNaN(checkOutDt.getTime())) continue;
+
+      const diffHours = Math.round(((checkOutDt.getTime() - shiftEndDt.getTime()) / 3600000) * 10) / 10;
+      if (diffHours < 0.5) continue;
+
+      const exists = await Overtime.findOne({ userId: emp._id, date: att.date }).lean();
+      if (exists) continue;
+
+      const workingDays = Number(struct.monthlyWorkingDays || 30);
+      const dailyHours = Number(emp.workingHours || 8);
+      const hourlyRate = Number(struct.hourlyRate) > 0
+        ? Number(struct.hourlyRate)
+        : Math.round(((Number(emp.salary || 0) / workingDays) / dailyHours) * 100) / 100;
+      const mult = Number(struct.overtimeMultiplier || 1.5);
+
+      await Overtime.create({
+        userId: emp._id,
+        employeeName: emp.name,
+        employeeIdCode: emp.employeeId || '',
+        date: att.date,
+        attendanceId: att._id,
+        shiftEndTime: shiftEndStr,
+        actualCheckOutTime: checkOutDt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
+        hours: diffHours,
+        hourlyRate,
+        multiplier: [1, 1.5, 2].includes(mult) ? mult : 1.5,
+        amount: Math.round(diffHours * hourlyRate * mult),
+        status: 'PENDING',
+        reason: `Auto-detected post-${shiftEndStr} check-out`,
+      });
+      createdCount++;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Synced ${createdCount} new overtime record(s) for ${targetMonth}.`,
+      createdCount,
     });
   } catch (error) {
     next(error);

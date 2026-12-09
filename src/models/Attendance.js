@@ -95,6 +95,15 @@ const AttendanceSchema = new mongoose.Schema(
       enum: ['INSIDE', 'OUTSIDE', 'DISABLED'],
       default: 'INSIDE',
     },
+    workMode: {
+      type: String,
+      enum: ['ON-SITE', 'REMOTE', 'OFFICE'],
+      default: 'ON-SITE',
+    },
+    workLocation: {
+      type: String,
+      default: '',
+    },
     totalHours: {
       type: Number,
       default: 0,

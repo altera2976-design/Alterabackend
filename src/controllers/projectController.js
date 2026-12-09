@@ -290,7 +290,14 @@ exports.createProject = async (req, res, next) => {
     // Handle Cover Image upload (multipart file or data:image base64) -> Google Drive CRM Files
     let coverImage = typeof rawBody.image === "string" && !rawBody.image.includes("images.unsplash.com") ? rawBody.image : "";
     let imageDriveFileId = "";
-    const uploadedCover = req.file || (Array.isArray(req.files) && req.files[0]);
+    const uploadedCover =
+      req.file ||
+      (Array.isArray(req.files) ? req.files[0] : req.files?.image?.[0]) ||
+      null;
+    const extraImageFiles = [
+      ...(Array.isArray(req.files?.photos) ? req.files.photos : []),
+      ...(Array.isArray(req.files?.images) ? req.files.images : []),
+    ];
     if (uploadedCover || (typeof rawBody.image === "string" && rawBody.image.startsWith("data:")) || rawBody.imageBase64) {
       const driveRes = await googleDriveService.uploadSourceToDrive({
         file: uploadedCover,
@@ -345,6 +352,52 @@ exports.createProject = async (req, res, next) => {
     };
 
     const project = await Project.create(projectData);
+
+    // Save cover photo + any additional multi-uploaded project photos to ProjectPhoto collection
+    if (coverImage && imageDriveFileId) {
+      await ProjectPhoto.create({
+        projectId: project._id,
+        projectName: project.name,
+        uploadedBy: req.user._id,
+        uploadedByName: req.user.name || "Admin",
+        photoUrl: coverImage,
+        driveFileId: imageDriveFileId,
+        folderType: "CRM Files",
+        description: "Project Cover Image",
+        category: "Progress",
+        capturedAt: new Date(),
+      }).catch(() => {});
+    }
+    for (const extraFile of extraImageFiles) {
+      try {
+        const driveRes = await googleDriveService.uploadSourceToDrive({
+          file: extraFile,
+          fileName: extraFile.originalname || `project_photo_${project.projectId}_${Date.now()}.jpg`,
+          mimeType: extraFile.mimetype || "image/jpeg",
+          folderType: "CRM Files",
+        });
+        const photoDoc = await ProjectPhoto.create({
+          projectId: project._id,
+          projectName: project.name,
+          uploadedBy: req.user._id,
+          uploadedByName: req.user.name || "Admin",
+          photoUrl: driveRes.fileUrl,
+          driveFileId: driveRes.driveFileId,
+          driveUrl: driveRes.driveUrl,
+          folderType: "CRM Files",
+          description: extraFile.originalname || "Project Image",
+          category: "Progress",
+          capturedAt: new Date(),
+        });
+        if (!project.image) {
+          project.image = photoDoc.photoUrl;
+          project.imageDriveFileId = photoDoc.driveFileId;
+          await project.save();
+        }
+      } catch (extraErr) {
+        console.warn("Failed to upload extra project image:", extraErr.message);
+      }
+    }
 
     // Audit log
     await logAudit({
@@ -857,9 +910,14 @@ exports.deleteProjectFile = async (req, res, next) => {
 exports.uploadProgressPhoto = async (req, res, next) => {
   try {
     const { photoUrl, photoBase64, fileName, mimeType, description, location, category, taskId } = req.body;
-    const uploadedFile = req.file || (Array.isArray(req.files) && req.files[0]);
+    const uploadedFiles = [
+      ...(req.file ? [req.file] : []),
+      ...(Array.isArray(req.files) ? req.files : []),
+      ...(Array.isArray(req.files?.photo) ? req.files.photo : []),
+      ...(Array.isArray(req.files?.photos) ? req.files.photos : []),
+    ];
 
-    if (!uploadedFile && !photoBase64 && !photoUrl) {
+    if (uploadedFiles.length === 0 && !photoBase64 && !photoUrl) {
       return res
         .status(400)
         .json({ success: false, message: "Photo file or photoUrl is required" });
@@ -872,24 +930,6 @@ exports.uploadProgressPhoto = async (req, res, next) => {
         .json({ success: false, message: "Project not found" });
     }
 
-    let finalPhotoUrl = photoUrl;
-    let driveFileId = "";
-    let driveUrl = "";
-
-    if (uploadedFile || photoBase64 || (typeof photoUrl === "string" && photoUrl.startsWith("data:"))) {
-      const driveRes = await googleDriveService.uploadSourceToDrive({
-        file: uploadedFile,
-        dataUrl: typeof photoUrl === "string" && photoUrl.startsWith("data:") ? photoUrl : undefined,
-        base64: photoBase64,
-        fileName: fileName || uploadedFile?.originalname || `site_photo_${project.projectId || project._id}_${Date.now()}.jpg`,
-        mimeType: mimeType || uploadedFile?.mimetype || "image/jpeg",
-        folderType: "CRM Files",
-      });
-      driveFileId = driveRes.driveFileId;
-      driveUrl = driveRes.driveUrl;
-      finalPhotoUrl = driveRes.fileUrl;
-    }
-
     let parsedLocation = location || null;
     if (typeof parsedLocation === "string") {
       try {
@@ -899,34 +939,120 @@ exports.uploadProgressPhoto = async (req, res, next) => {
       }
     }
 
-    const photo = await ProjectPhoto.create({
-      projectId: project._id,
-      projectName: project.name,
-      taskId: taskId || null,
-      uploadedBy: req.user._id,
-      uploadedByName: req.user.name,
-      photoUrl: finalPhotoUrl,
-      driveFileId,
-      driveUrl,
-      folderType: "CRM Files",
-      description: description || "",
-      location: parsedLocation,
-      category: category || "Progress",
-      capturedAt: new Date(),
-    });
+    const createdPhotos = [];
+    const sourcesToProcess =
+      uploadedFiles.length > 0
+        ? uploadedFiles.map((f) => ({ file: f }))
+        : [{ file: null }];
+
+    for (const src of sourcesToProcess) {
+      let finalPhotoUrl = photoUrl;
+      let driveFileId = "";
+      let driveUrl = "";
+
+      if (src.file || photoBase64 || (typeof photoUrl === "string" && photoUrl.startsWith("data:"))) {
+        const driveRes = await googleDriveService.uploadSourceToDrive({
+          file: src.file,
+          dataUrl: typeof photoUrl === "string" && photoUrl.startsWith("data:") ? photoUrl : undefined,
+          base64: photoBase64,
+          fileName: fileName || src.file?.originalname || `site_photo_${project.projectId || project._id}_${Date.now()}.jpg`,
+          mimeType: mimeType || src.file?.mimetype || "image/jpeg",
+          folderType: "CRM Files",
+        });
+        driveFileId = driveRes.driveFileId;
+        driveUrl = driveRes.driveUrl;
+        finalPhotoUrl = driveRes.fileUrl;
+      }
+
+      const photo = await ProjectPhoto.create({
+        projectId: project._id,
+        projectName: project.name,
+        taskId: taskId || null,
+        uploadedBy: req.user._id,
+        uploadedByName: req.user.name,
+        photoUrl: finalPhotoUrl,
+        driveFileId,
+        driveUrl,
+        folderType: "CRM Files",
+        description: description || src.file?.originalname || "",
+        location: parsedLocation,
+        category: category || "Progress",
+        capturedAt: new Date(),
+      });
+      createdPhotos.push(photo);
+
+      if (!project.image && finalPhotoUrl) {
+        project.image = finalPhotoUrl;
+        project.imageDriveFileId = driveFileId || "";
+        await project.save();
+      }
+    }
 
     await logAudit({
       req,
       action: "PHOTO_UPLOADED",
       project,
-      description: `${req.user.name} uploaded site photo: ${description || "Progress update"}`,
-      attachment: finalPhotoUrl,
+      description: `${req.user.name} uploaded ${createdPhotos.length} site photo(s): ${description || "Progress update"}`,
+      attachment: createdPhotos[0]?.photoUrl || "",
     });
 
-    emitSocket(req, "project:photo", photo);
+    for (const p of createdPhotos) {
+      emitSocket(req, "project:photo", p);
+    }
     emitSocket(req, "project:updated", project);
 
-    res.status(201).json({ success: true, data: photo });
+    res.status(201).json({
+      success: true,
+      data: createdPhotos.length === 1 ? createdPhotos[0] : createdPhotos,
+      photos: createdPhotos,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.deleteProjectPhoto = async (req, res, next) => {
+  try {
+    const project = await Project.findById(req.params.id);
+    if (!project) {
+      return res.status(404).json({ success: false, message: "Project not found" });
+    }
+
+    const photo = await ProjectPhoto.findOne({ _id: req.params.photoId, projectId: project._id });
+    if (!photo) {
+      return res.status(404).json({ success: false, message: "Photo not found" });
+    }
+
+    const isAdmin = checkIsAdmin(req.user);
+    const isPM = project.projectManager?.userId?.toString() === req.user._id.toString();
+    const isOwner = project.createdBy?.toString() === req.user._id.toString();
+    const isUploader = photo.uploadedBy?.toString() === req.user._id.toString();
+    if (!isAdmin && !isPM && !isOwner && !isUploader) {
+      return res.status(403).json({ success: false, message: "Not authorized to delete this photo." });
+    }
+
+    if (photo.driveFileId) {
+      await googleDriveService.deleteFileFromDrive(photo.driveFileId).catch(() => {});
+    }
+    const deletedUrl = photo.photoUrl;
+    await ProjectPhoto.findByIdAndDelete(photo._id);
+
+    if (project.image && project.image === deletedUrl) {
+      const nextPhoto = await ProjectPhoto.findOne({ projectId: project._id }).sort({ capturedAt: -1 });
+      project.image = nextPhoto?.photoUrl || "";
+      project.imageDriveFileId = nextPhoto?.driveFileId || "";
+      await project.save();
+    }
+
+    await logAudit({
+      req,
+      action: "PHOTO_DELETED",
+      project,
+      description: `${req.user.name} deleted project photo`,
+    });
+
+    emitSocket(req, "project:updated", project);
+    res.status(200).json({ success: true, message: "Photo deleted successfully." });
   } catch (error) {
     next(error);
   }

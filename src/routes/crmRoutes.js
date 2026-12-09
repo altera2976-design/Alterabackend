@@ -11,6 +11,8 @@ router.get('/leads', checkPermission('crm_leads', 'view'), crmController.getLead
 router.post('/leads', checkPermission('crm_leads', 'create'), handleUpload('attachments', uploadConfig.MAX_UPLOAD_FILES), crmController.createLead);
 router.put('/leads/:id', checkPermission('crm_leads', 'edit'), handleUpload('attachments', uploadConfig.MAX_UPLOAD_FILES), crmController.updateLead);
 router.patch('/leads/:id', checkPermission('crm_leads', 'edit'), handleUpload('attachments', uploadConfig.MAX_UPLOAD_FILES), crmController.updateLead);
+router.patch('/leads/:id/status', checkPermission('crm_leads', 'edit'), crmController.updateLead);
+router.get('/leads/:id/history', checkPermission('crm_leads', 'view'), crmController.getLeadHistory);
 router.post('/leads/:id/attachments', checkPermission('crm_leads', 'edit'), handleUpload('attachments', uploadConfig.MAX_UPLOAD_FILES), crmController.uploadLeadAttachments);
 router.delete('/leads/:id/attachments/:attachmentId', checkPermission('crm_leads', 'edit'), crmController.deleteLeadAttachment);
 router.delete('/leads/:id', checkPermission('crm_leads', 'delete'), crmController.deleteLead);

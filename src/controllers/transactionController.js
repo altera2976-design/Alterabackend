@@ -1339,3 +1339,202 @@ exports.updateAdvanceRecoverySettings = async (req, res, next) => {
     next(error);
   }
 };
+
+exports.getClientAdvances = async (req, res, next) => {
+  try {
+    const advances = await Transaction.find({
+      transactionType: 'Advance Payment',
+      advanceCategory: 'CLIENT',
+    })
+      .populate('customerId', 'name phone email')
+      .populate('projectId', 'name projectId')
+      .sort({ transactionDate: -1, createdAt: -1 });
+
+    res.status(200).json({
+      success: true,
+      count: advances.length,
+      data: advances,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.createClientAdvance = async (req, res, next) => {
+  try {
+    const {
+      customerId,
+      customerName,
+      projectId,
+      projectName,
+      agreedAmount,
+      amount,
+      transactionDate,
+      paymentMethod,
+      referenceId,
+      remarks,
+      idempotencyKey,
+    } = req.body;
+
+    const numAmount = Number(amount);
+    if (!amount || isNaN(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid advance amount (> 0) is required.' });
+    }
+
+    if (idempotencyKey && String(idempotencyKey).trim()) {
+      const existingKey = await Transaction.findOne({ idempotencyKey: String(idempotencyKey).trim() }).lean();
+      if (existingKey) {
+        return res.status(409).json({
+          success: false,
+          message: `Duplicate request prevented (${existingKey.transactionId}).`,
+          existingTransaction: existingKey,
+        });
+      }
+    }
+
+    if (referenceId && String(referenceId).trim()) {
+      const existingRef = await Transaction.findOne({ referenceId: String(referenceId).trim() }).lean();
+      if (existingRef) {
+        return res.status(409).json({
+          success: false,
+          message: `Reference ID ${referenceId} already exists (${existingRef.transactionId}).`,
+          existingTransaction: existingRef,
+        });
+      }
+    }
+
+    let resolvedCustomerName = String(customerName || '').trim();
+    if (customerId && mongoose.Types.ObjectId.isValid(customerId)) {
+      const Client = require('../models/Client');
+      const clientDoc = await Client.findById(customerId).select('name').lean();
+      if (clientDoc) resolvedCustomerName = clientDoc.name;
+    }
+
+    let resolvedProjectName = String(projectName || '').trim();
+    if (projectId && mongoose.Types.ObjectId.isValid(projectId)) {
+      const Project = require('../models/Project');
+      const projDoc = await Project.findById(projectId).select('name').lean();
+      if (projDoc) resolvedProjectName = projDoc.name;
+    }
+
+    const totalAgreed = Math.max(numAmount, Number(agreedAmount) || numAmount);
+    const remaining = Math.max(0, totalAgreed - numAmount);
+    const txId = await generateTransactionId();
+    const parsedDate = transactionDate ? new Date(transactionDate) : new Date();
+
+    const tx = await Transaction.create({
+      transactionId: txId,
+      referenceId: referenceId ? String(referenceId).trim() : '',
+      idempotencyKey: idempotencyKey ? String(idempotencyKey).trim() : undefined,
+      customerId: customerId && mongoose.Types.ObjectId.isValid(customerId) ? customerId : undefined,
+      customerName: resolvedCustomerName || 'Client',
+      projectId: projectId && mongoose.Types.ObjectId.isValid(projectId) ? projectId : undefined,
+      projectName: resolvedProjectName,
+      transactionType: 'Advance Payment',
+      advanceCategory: 'CLIENT',
+      paymentMethod: paymentMethod || 'UPI',
+      agreedAmount: totalAgreed,
+      amount: numAmount,
+      remainingBalance: remaining,
+      status: remaining <= 0 ? 'Completed' : 'Partially Paid',
+      transactionDate: parsedDate,
+      description: `Client Advance${resolvedProjectName ? ` - ${resolvedProjectName}` : ''}`,
+      notes: String(remarks || '').trim(),
+      adminId: req.user._id,
+      adminName: req.user.name,
+      partialPayments: [
+        {
+          amount: numAmount,
+          paymentMethod: paymentMethod || 'UPI',
+          referenceId: referenceId ? String(referenceId).trim() : '',
+          paymentDate: parsedDate,
+          remarks: String(remarks || '').trim() || 'Initial advance payment',
+          recordedBy: req.user._id,
+          recordedByName: req.user.name,
+        },
+      ],
+      timeline: [
+        {
+          previousStatus: '',
+          newStatus: remaining <= 0 ? 'Completed' : 'Partially Paid',
+          changedBy: req.user._id,
+          changedByName: req.user.name,
+          changedAt: new Date(),
+          reason: `Client advance ₹${numAmount} recorded against agreed ₹${totalAgreed}.`,
+        },
+      ],
+    });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('transaction_updated', { type: 'CLIENT_ADVANCE_CREATED', transaction: tx });
+    }
+
+    res.status(201).json({
+      success: true,
+      message: `Client advance ${tx.transactionId} recorded.`,
+      data: tx,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+exports.recordPartialPayment = async (req, res, next) => {
+  try {
+    const { amount, paymentMethod, referenceId, paymentDate, remarks } = req.body;
+    const addAmount = Number(amount);
+    if (!amount || isNaN(addAmount) || addAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid partial payment amount (> 0) is required.' });
+    }
+
+    const tx = await Transaction.findById(req.params.id);
+    if (!tx) {
+      return res.status(404).json({ success: false, message: 'Transaction not found.' });
+    }
+
+    const agreed = Math.max(Number(tx.agreedAmount) || Number(tx.amount) || 0, Number(tx.amount) + addAmount);
+    const prevPaid = Number(tx.amount) || 0;
+    const newPaid = prevPaid + addAmount;
+    const newRemaining = Math.max(0, agreed - newPaid);
+    const prevStatus = tx.status;
+
+    tx.agreedAmount = agreed;
+    tx.amount = newPaid;
+    tx.remainingBalance = newRemaining;
+    tx.status = newRemaining <= 0 ? 'Completed' : 'Partially Paid';
+    if (!tx.partialPayments) tx.partialPayments = [];
+    tx.partialPayments.push({
+      amount: addAmount,
+      paymentMethod: paymentMethod || tx.paymentMethod || 'UPI',
+      referenceId: referenceId ? String(referenceId).trim() : '',
+      paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
+      remarks: String(remarks || '').trim(),
+      recordedBy: req.user._id,
+      recordedByName: req.user.name,
+    });
+    tx.timeline.push({
+      previousStatus: prevStatus,
+      newStatus: tx.status,
+      changedBy: req.user._id,
+      changedByName: req.user.name,
+      changedAt: new Date(),
+      reason: `Partial payment of ₹${addAmount} recorded. Total paid: ₹${newPaid}, Remaining: ₹${newRemaining}.`,
+    });
+
+    await tx.save();
+
+    const io = req.app.get('io');
+    if (io) {
+      io.emit('transaction_updated', { type: 'PARTIAL_PAYMENT', transaction: tx });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Partial payment of ₹${addAmount} added.`,
+      data: tx,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
